@@ -6,8 +6,8 @@ toolchain go1.26.12
 
 require (
 	github.com/jackc/pgx/v5 v5.10.0
-	github.com/seeken/selecto-go v0.3.1-0.20261211185027-b788e9beb9ec
-	github.com/seeken/selecto-go-updato v0.1.0
+	github.com/seeken/selecto-go v0.3.1-0.20261222230026-57f0ec6eed90
+	github.com/seeken/selecto-go-updato v0.4.1-0.20261222043329-0f751b2816b5
 	modernc.org/sqlite v1.56.0
 )
 
