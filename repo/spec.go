@@ -1,6 +1,7 @@
 package repo
 
 import (
+	"slices"
 	"sort"
 	"strings"
 
@@ -26,6 +27,11 @@ type ChildSpec struct {
 	ChildKey  string
 	Domain    *domain.Domain
 	Spec      *Spec
+	// Fixed are the association's fixed conditions on the child rows.
+	Fixed []expr.Predicate
+	// Joined is set when only the parent's join tells which children belong to
+	// it: the association compares fields, has scope keys or goes over a bridge.
+	Joined bool
 }
 
 // Spec is the parsed apex / rim / child-collection tree for a query selection.
@@ -35,6 +41,7 @@ type Spec struct {
 	RootFields             []string
 	SelectedRootFields     map[string]bool
 	RawSelects             []expr.Expr
+	GroupBy                []string
 	Rims                   map[string]*RimSpec
 	Children               map[string]*ChildSpec
 	UpdatableRelationships []string
@@ -62,18 +69,40 @@ func buildSpec(d *domain.Domain, q *Query, mode queryMode) (*Spec, error) {
 			return nil, NewError(ErrQueryNotUpdatable, "direct to-many WHERE filters are not allowed on editable cones; use Rows() or WhereExists", map[string]any{"reason": "to_many_filter"})
 		}
 	}
+	groups := requiredGroups(d)
+	if mode == modeCone && len(groups) > 0 {
+		return nil, NewError(ErrQueryNotUpdatable, "cones cannot be loaded from a domain with required_group_by; use Rows() instead", map[string]any{"reason": "group_by"})
+	}
+	for _, field := range q.groupBy {
+		if !slices.Contains(groups, field) {
+			groups = append(groups, field)
+		}
+	}
 	fields := q.selected
 	if len(fields) == 0 && len(q.selectExprs) == 0 {
-		fields = append([]string(nil), d.Source().Fields...)
+		if fields = groups; len(groups) == 0 {
+			fields = append([]string(nil), d.Source().Fields...)
+		}
 	}
-	spec, err := buildSpecForDomain(d, fields, q.selectExprs, mode)
+	// A collapsed query returns no single root row per result, so nothing may
+	// be selected beside what the caller asked for.
+	collapsed := len(groups) > 0 || q.distinct || slices.ContainsFunc(q.selectExprs, func(e expr.Expr) bool { return aggregates(d, e) })
+	for _, field := range d.RequiredSelected() {
+		if (!collapsed || slices.Contains(groups, field)) && !crossesToMany(d, field) {
+			fields = append(slices.Clone(fields), field)
+		}
+	}
+	spec, err := buildSpecForDomain(d, fields, q.selectExprs, collapsed, mode)
 	if err != nil {
+		return nil, err
+	}
+	if spec.GroupBy, err = resolveGrouping(spec, q, groups); err != nil {
 		return nil, err
 	}
 	return spec, nil
 }
 
-func buildSpecForDomain(d *domain.Domain, fields []string, rawExprs []expr.Expr, mode queryMode) (*Spec, error) {
+func buildSpecForDomain(d *domain.Domain, fields []string, rawExprs []expr.Expr, collapsed bool, mode queryMode) (*Spec, error) {
 	src := d.Source()
 	pk := src.PrimaryKey
 	known := map[string]bool{}
@@ -119,7 +148,7 @@ func buildSpecForDomain(d *domain.Domain, fields []string, rawExprs []expr.Expr,
 		}
 	}
 
-	if pk != "" && !selectedSet[pk] && len(rawExprs) == 0 {
+	if pk != "" && !selectedSet[pk] && len(rawExprs) == 0 && !collapsed {
 		rootFields = append([]string{pk}, rootFields...)
 	}
 
@@ -132,6 +161,18 @@ func buildSpecForDomain(d *domain.Domain, fields []string, rawExprs []expr.Expr,
 		return nil, err
 	}
 
+	// Children are matched to their parent by its key.
+	for _, name := range sortedNames(children) {
+		key := children[name].ParentKey
+		if containsStr(rootFields, key) || slices.ContainsFunc(rawExprs, func(e expr.Expr) bool { return isPlainField(e) && e.Name == key }) {
+			continue
+		}
+		if collapsed {
+			return nil, NewError(ErrInvalidArgument, "relationship "+name+" needs "+key+" to be selected when rows are grouped, distinct or aggregated", map[string]any{"relationship": name, "field": key})
+		}
+		rootFields = append([]string{key}, rootFields...)
+	}
+
 	updatable := []string{}
 	for name, c := range children {
 		if c.Writable {
@@ -140,7 +181,7 @@ func buildSpecForDomain(d *domain.Domain, fields []string, rawExprs []expr.Expr,
 	}
 	sort.Strings(updatable)
 
-	return &Spec{
+	spec := &Spec{
 		Domain:                 d,
 		PrimaryKey:             pk,
 		RootFields:             rootFields,
@@ -149,7 +190,11 @@ func buildSpecForDomain(d *domain.Domain, fields []string, rawExprs []expr.Expr,
 		Rims:                   rims,
 		Children:               children,
 		UpdatableRelationships: updatable,
-	}, nil
+	}
+	if err := checkOutputNames(spec); err != nil {
+		return nil, err
+	}
+	return spec, nil
 }
 
 func buildRims(rimPaths map[string][]string, assocs map[string]domain.Association, schemas map[string]domain.Relation) (map[string]*RimSpec, error) {
@@ -192,6 +237,11 @@ func buildRimNode(relName string, assoc domain.Association, schema domain.Relati
 		}
 		nestedPaths[subRel] = append(nestedPaths[subRel], rest)
 	}
+	for _, field := range fields {
+		if _, both := nestedPaths[field]; both {
+			return nil, duplicateOutput(relName + "." + field)
+		}
+	}
 	nested, err := buildRims(nestedPaths, schema.Associations, rootSchemas)
 	if err != nil {
 		return nil, err
@@ -224,12 +274,20 @@ func buildChildren(childPaths map[string][]string, parentDomain *domain.Domain, 
 		if childKey == "" {
 			childKey = assoc.RelatedKey
 		}
-		childSpec, err := buildSpecForDomain(wrel.Domain, subPaths, nil, mode)
+		childSpec, err := buildSpecForDomain(wrel.Domain, subPaths, nil, false, mode)
 		if err != nil {
 			return nil, err
 		}
 		if !containsStr(childSpec.RootFields, childKey) {
 			childSpec.RootFields = append([]string{childKey}, childSpec.RootFields...)
+			if err := checkOutputNames(childSpec); err != nil {
+				return nil, err
+			}
+		}
+		fixed, declared := fixedConditions(wrel.Domain, assoc.Where)
+		joined := !declared || len(assoc.Conditions) > 0 || assoc.Through != nil || assoc.SourceScopeKey != "" || assoc.TargetScopeKey != ""
+		if _, ok := parentDomain.Joins()[relName]; joined && !ok {
+			return nil, NewError(ErrInvalidArgument, "relationship "+relName+" needs a declared join to apply its association's conditions", map[string]any{"relationship": relName})
 		}
 		out[relName] = &ChildSpec{
 			Name:      relName,
@@ -239,9 +297,29 @@ func buildChildren(childPaths map[string][]string, parentDomain *domain.Domain, 
 			ChildKey:  childKey,
 			Domain:    wrel.Domain,
 			Spec:      childSpec,
+			Fixed:     fixed,
+			Joined:    joined,
 		}
 	}
 	return out, nil
+}
+
+// fixedConditions returns an association's fixed conditions as filters on the
+// child domain, and whether that domain declares every field they name.
+func fixedConditions(child *domain.Domain, where map[string]any) ([]expr.Predicate, bool) {
+	columns := child.Source().Columns
+	predicates := make([]expr.Predicate, 0, len(where))
+	for _, field := range sortedNames(where) {
+		if _, ok := columns[field]; !ok {
+			return nil, false
+		}
+		if where[field] == nil {
+			predicates = append(predicates, expr.IsNull(field))
+		} else {
+			predicates = append(predicates, expr.Eq(field, where[field]))
+		}
+	}
+	return predicates, true
 }
 
 func hasToManyPredicate(d *domain.Domain, preds []expr.Predicate) bool {

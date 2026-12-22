@@ -3,7 +3,7 @@ package repo
 import (
 	"context"
 	"fmt"
-	"sort"
+	"slices"
 
 	selecto "github.com/seeken/selecto-go"
 	"github.com/seeken/selecto-go/expr"
@@ -19,6 +19,8 @@ type projectionSlot struct {
 	rootField string
 	rimPath   []string
 	rawAlias  string
+	// column is the position of the value in a result row.
+	column int
 }
 
 func loadTree(ctx context.Context, session *Session, q *Query, spec *Spec, mode queryMode) ([]map[string]any, loadMeta, error) {
@@ -54,20 +56,16 @@ func loadLevel(
 	if len(spec.RawSelects) > 0 {
 		sq = sq.SelectExpr(spec.RawSelects...)
 		for _, raw := range spec.RawSelects {
-			alias := raw.Alias
-			if alias == "" {
-				alias = raw.Name
-			}
-			slots = append(slots, projectionSlot{rawAlias: alias})
+			slots = append(slots, projectionSlot{rawAlias: outputName(raw)})
 		}
 	}
 
+	if len(spec.GroupBy) > 0 {
+		sq = sq.GroupBy(spec.GroupBy...)
+	}
 	if q != nil {
 		if len(q.predicates) > 0 {
 			sq = sq.Where(q.predicates...)
-		}
-		if len(q.groupBy) > 0 {
-			sq = sq.GroupBy(q.groupBy...)
 		}
 		for _, ord := range q.orderBy {
 			sq = sq.OrderByExpr(ord.Expr, ord.Direction)
@@ -96,6 +94,11 @@ func loadLevel(
 		return nil, loadMeta{}, err
 	}
 
+	placeSlots(slots, sq)
+	if err := nameUnnamedSlots(slots, spec, result.Columns); err != nil {
+		return nil, loadMeta{}, err
+	}
+
 	rows := make([]map[string]any, 0, len(result.Rows))
 	meta := loadMeta{
 		rootRevisions:  append([]string(nil), result.RowRevisions...),
@@ -105,22 +108,18 @@ func loadLevel(
 	for rowIdx, rawRow := range result.Rows {
 		m := make(map[string]any, len(spec.RootFields)+len(spec.Rims)+len(spec.Children))
 		rimBuckets := map[string]map[string]any{}
-		for colIdx, slot := range slots {
-			if colIdx >= len(rawRow) {
-				continue
+		for _, slot := range slots {
+			if slot.column >= len(rawRow) {
+				return nil, loadMeta{}, fmt.Errorf("query returned %d columns, expected more than %d", len(rawRow), slot.column)
 			}
-			val := rawRow[colIdx]
+			val := rawRow[slot.column]
 			switch {
 			case slot.rootField != "":
 				m[slot.rootField] = val
 			case len(slot.rimPath) > 0:
 				assignNestedRim(rimBuckets, slot.rimPath, val)
 			default:
-				name := slot.rawAlias
-				if name == "" && colIdx < len(result.Columns) {
-					name = result.Columns[colIdx]
-				}
-				m[name] = val
+				m[slot.rawAlias] = val
 			}
 		}
 		for rimName := range spec.Rims {
@@ -134,13 +133,7 @@ func loadLevel(
 		return rows, meta, nil
 	}
 
-	childNames := make([]string, 0, len(spec.Children))
-	for name := range spec.Children {
-		childNames = append(childNames, name)
-	}
-	sort.Strings(childNames)
-
-	for _, relName := range childNames {
+	for _, relName := range sortedNames(spec.Children) {
 		cs := spec.Children[relName]
 		parentIDs := make([]any, 0, len(rows))
 		seenID := map[string]bool{}
@@ -171,16 +164,26 @@ func loadLevel(
 			childQuery,
 			cs.Spec,
 			mode,
-			[]expr.Predicate{expr.In(cs.ChildKey, parentIDs...)},
+			append([]expr.Predicate{expr.In(cs.ChildKey, parentIDs...)}, cs.Fixed...),
 		)
 		if err != nil {
 			return nil, loadMeta{}, err
+		}
+
+		var related map[relatedPair]bool
+		if cs.Joined && len(childRows) > 0 {
+			if related, err = loadRelatedPairs(ctx, session, engine, cs, parentIDs); err != nil {
+				return nil, loadMeta{}, err
+			}
 		}
 
 		grouped := make(map[string][]map[string]any, len(parentIDs))
 		groupedRevs := make(map[string]map[string]string, len(parentIDs))
 		for idx, cr := range childRows {
 			fkKey := canonicalID(cr[cs.ChildKey])
+			if cs.Joined && !related[relatedPair{parent: fkKey, child: canonicalID(cr[cs.Spec.PrimaryKey])}] {
+				continue
+			}
 			grouped[fkKey] = append(grouped[fkKey], cr)
 			if mode == modeCone && idx < len(childMeta.rootRevisions) && childMeta.rootRevisions[idx] != "" {
 				if groupedRevs[fkKey] == nil {
@@ -206,16 +209,79 @@ func loadLevel(
 	return rows, meta, nil
 }
 
+// placeSlots finds the result column of each slot. The engine puts the
+// domain's required selections first and drops repeated fields, so a value is
+// not always at the position it was selected at.
+func placeSlots(slots []projectionSlot, sq query.Query) {
+	fields := map[string]int{}
+	computed := []int{}
+	for position, output := range sq.EffectiveSelects() {
+		if isPlainField(output) {
+			fields[output.Name] = position
+		} else {
+			computed = append(computed, position)
+		}
+	}
+	for index, selected := range sq.Selects() {
+		if isPlainField(selected) {
+			slots[index].column = fields[selected.Name]
+			continue
+		}
+		slots[index].column, computed = computed[0], computed[1:]
+	}
+}
+
+// nameUnnamedSlots gives an expression without a name the one the database
+// chose, which must not be the name of another output.
+func nameUnnamedSlots(slots []projectionSlot, spec *Spec, columns []string) error {
+	named := *spec
+	named.RawSelects = slices.Clone(spec.RawSelects)
+	first := len(slots) - len(named.RawSelects)
+	for index, raw := range named.RawSelects {
+		slot := &slots[first+index]
+		if slot.rawAlias == "" && slot.column < len(columns) {
+			slot.rawAlias = columns[slot.column]
+			named.RawSelects[index] = raw.As(slot.rawAlias)
+		}
+	}
+	return checkOutputNames(&named)
+}
+
+// relatedPair is one parent key and the primary key of a child related to it.
+type relatedPair struct{ parent, child string }
+
+// loadRelatedPairs asks the parent's engine which children its association
+// joins, with every condition the association has.
+func loadRelatedPairs(ctx context.Context, session *Session, engine *selecto.Engine, cs *ChildSpec, parentIDs []any) (map[relatedPair]bool, error) {
+	const parentColumn, childColumn = "selecto_parent", "selecto_child"
+	sq := engine.Query().
+		SelectExpr(expr.Field(cs.ParentKey).As(parentColumn), expr.Field(cs.Name+"."+cs.Spec.PrimaryKey).As(childColumn)).
+		Where(expr.In(cs.ParentKey, parentIDs...))
+	if sq.Err() != nil {
+		return nil, sq.Err()
+	}
+	result, err := engine.All(ctx, sq, session.bindings)
+	if err != nil {
+		return nil, err
+	}
+	parent, child := slices.Index(result.Columns, parentColumn), slices.Index(result.Columns, childColumn)
+	if parent < 0 || child < 0 {
+		return nil, fmt.Errorf("relationship %s returned no keys", cs.Name)
+	}
+	related := make(map[relatedPair]bool, len(result.Rows))
+	for _, row := range result.Rows {
+		if row[child] != nil {
+			related[relatedPair{parent: canonicalID(row[parent]), child: canonicalID(row[child])}] = true
+		}
+	}
+	return related, nil
+}
+
 func collectRimSlots(prefix string, path []string, rims map[string]*RimSpec, selectFields *[]string, slots *[]projectionSlot) {
 	if len(rims) == 0 {
 		return
 	}
-	names := make([]string, 0, len(rims))
-	for name := range rims {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
+	for _, name := range sortedNames(rims) {
 		rim := rims[name]
 		curPath := append(append([]string(nil), path...), name)
 		curPrefix := name

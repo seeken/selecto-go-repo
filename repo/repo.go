@@ -153,13 +153,17 @@ func (q *Query) OrderBy(field, direction string) *Query {
 }
 
 // GroupBy adds GROUP BY fields (allowed on Rows/Row, refused on Cones/FindCone).
+// Every other selected or ordering field must be inside an aggregate. Without
+// a selection, the grouped fields are selected.
 func (q *Query) GroupBy(fields ...string) *Query {
 	cp := q.clone()
 	cp.groupBy = append(cp.groupBy, fields...)
 	return cp
 }
 
-// Distinct marks the query distinct (allowed on Rows/Row, refused on Cones/FindCone).
+// Distinct returns each combination of the selected fields once (allowed on
+// Rows/Row, refused on Cones/FindCone). Rows can only be ordered by a selected
+// field, and a computed output needs a GroupBy whose fields are all selected.
 func (q *Query) Distinct() *Query {
 	cp := q.clone()
 	cp.distinct = true
@@ -197,10 +201,19 @@ func (q *Query) Rows(ctx context.Context) ([]map[string]any, error) {
 	return rows, nil
 }
 
+// limitedTo caps the query at n rows and keeps a smaller limit it already has.
+func (q *Query) limitedTo(n int) *Query {
+	if q.limit != nil && *q.limit < n {
+		return q
+	}
+	return q.Limit(n)
+}
+
 // Row executes a read-only query expecting a single nested map.
 // Returns ErrRecordNotFound if 0 rows match and ErrMultipleMatches if >1 match.
+// With Limit(1) it returns the first match.
 func (q *Query) Row(ctx context.Context) (map[string]any, error) {
-	rows, err := q.Limit(2).Rows(ctx)
+	rows, err := q.limitedTo(2).Rows(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -291,7 +304,7 @@ func (q *Query) Cones(ctx context.Context) ([]*Cone, error) {
 // FindCone fetches a single editable *Cone by primary key.
 func (q *Query) FindCone(ctx context.Context, id any) (*Cone, error) {
 	pk := q.repo.domain.Source().PrimaryKey
-	cones, err := q.Where(expr.Eq(pk, id)).Limit(2).Cones(ctx)
+	cones, err := q.Where(expr.Eq(pk, id)).limitedTo(2).Cones(ctx)
 	if err != nil {
 		return nil, err
 	}
