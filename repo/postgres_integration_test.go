@@ -474,8 +474,11 @@ func TestPostgresEndToEndConesRowsAnchorConcurrencyAndTransactions(t *testing.T)
 		t.Fatalf("expected child-only plan to use ReferenceOnly Anchor")
 	}
 	preview, err := plan.Preview(ctx)
-	if err != nil || len(preview.Statements) == 0 {
-		t.Fatalf("Preview failed: %v (preview=%+v)", err, preview)
+	if err != nil || len(preview.Statements) != 2 {
+		t.Fatalf("Preview failed (expected anchor + single PG17+ MERGE): err=%v preview=%+v", err, preview)
+	}
+	if !strings.HasPrefix(preview.Statements[1].Text, `MERGE INTO "option_choices" AS target`) {
+		t.Fatalf("expected PG17+ MERGE INTO statement for child delta, got: %s", preview.Statements[1].Text)
 	}
 
 	afterChildEdit, err := plan.Execute(ctx)
