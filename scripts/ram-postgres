@@ -1,0 +1,145 @@
+#!/bin/sh
+# Ephemeral RAM-disk PostgreSQL for selecto-go-repo tests.
+set -eu
+
+STATE_FILE="${SELECTO_GO_REPO_RAM_PG_STATE:-/tmp/selecto-go-repo-ram-pg.state}"
+RAM_SECTORS="${SELECTO_GO_REPO_RAM_PG_SECTORS:-262144}"
+PORT="${SELECTO_GO_REPO_RAM_PG_PORT:-55486}"
+
+find_pg_bin() {
+  for dir in /opt/homebrew/bin /usr/local/bin /usr/lib/postgresql/18/bin /usr/lib/postgresql/17/bin /usr/lib/postgresql/16/bin; do
+    if [ -x "$dir/$1" ]; then
+      printf '%s\n' "$dir/$1"
+      return 0
+    fi
+  done
+  command -v "$1"
+}
+
+INITDB=$(find_pg_bin initdb)
+PG_CTL=$(find_pg_bin pg_ctl)
+
+load_state() {
+  RAM_DEV=""
+  RAM_MNT=""
+  PGDATA=""
+  SOCKDIR=""
+  PG_URL=""
+  if [ -f "$STATE_FILE" ]; then
+    # shellcheck disable=SC1090
+    . "$STATE_FILE"
+  fi
+}
+
+cmd_start() {
+  load_state
+  if [ -n "$PGDATA" ] && [ -d "$PGDATA" ] && "$PG_CTL" -D "$PGDATA" status >/dev/null 2>&1; then
+    echo "RAM PostgreSQL already running: $PG_URL"
+    return 0
+  fi
+
+  RAM_DEV=""
+  RAM_MNT=""
+  SOCKDIR=""
+  trap 'cmd_stop >/dev/null 2>&1 || true' EXIT
+  if [ "$(uname -s)" = "Linux" ] && [ -d /dev/shm ] && [ -w /dev/shm ]; then
+    RAM_MNT=$(mktemp -d /dev/shm/selecto_go_repo_ram_XXXXXX)
+  elif [ "$(uname -s)" = "Darwin" ]; then
+    RAM_DEV=$(hdiutil attach -nomount "ram://$RAM_SECTORS" | awk '{print $1}')
+    RAM_MNT=$(mktemp -d /tmp/selecto_go_repo_ram_XXXXXX)
+    newfs_hfs -v SelectoGoRepoPG "$RAM_DEV" >/dev/null
+    mount -t hfs -o nobrowse,noatime "$RAM_DEV" "$RAM_MNT"
+  else
+    RAM_MNT=$(mktemp -d /tmp/selecto_go_repo_ram_XXXXXX)
+  fi
+
+  PGDATA="$RAM_MNT/pgdata"
+  SOCKDIR=$(mktemp -d /tmp/selecto_go_repo_pgsock_XXXXXX)
+  LOGFILE="$SOCKDIR/postgres.log"
+
+  "$INITDB" -D "$PGDATA" -U postgres -A trust --encoding=UTF8 --no-sync >/dev/null 2>&1 \
+    || "$INITDB" -D "$PGDATA" -U postgres -A trust --encoding=UTF8 >/dev/null 2>&1
+
+  cat >> "$PGDATA/postgresql.conf" <<CONF
+listen_addresses = '127.0.0.1'
+port = $PORT
+fsync = off
+synchronous_commit = off
+full_page_writes = off
+wal_level = minimal
+max_wal_senders = 0
+checkpoint_timeout = 1h
+shared_buffers = 64MB
+max_connections = 50
+CONF
+
+  "$PG_CTL" -D "$PGDATA" -l "$LOGFILE" -w -o "-k $SOCKDIR" start >/dev/null
+  "$(find_pg_bin createdb)" -h 127.0.0.1 -p "$PORT" -U postgres selecto_go_repo_test
+  PG_URL="postgres://postgres@127.0.0.1:$PORT/selecto_go_repo_test?sslmode=disable"
+
+  cat > "$STATE_FILE" <<EOF
+RAM_DEV='$RAM_DEV'
+RAM_MNT='$RAM_MNT'
+PGDATA='$PGDATA'
+SOCKDIR='$SOCKDIR'
+PG_URL='$PG_URL'
+EOF
+
+  trap - EXIT
+  echo "Started RAM PostgreSQL: $PG_URL (mount: $RAM_MNT, dev: ${RAM_DEV:-tmpfs})"
+}
+
+cmd_stop() {
+  load_state
+  if [ -n "$PGDATA" ] && [ -d "$PGDATA" ]; then
+    "$PG_CTL" -D "$PGDATA" -m immediate -w stop >/dev/null 2>&1 || true
+  fi
+  if [ -n "$RAM_MNT" ] && [ -d "$RAM_MNT" ]; then
+    umount -f "$RAM_MNT" >/dev/null 2>&1 || diskutil unmount force "$RAM_MNT" >/dev/null 2>&1 || true
+    rm -rf "$RAM_MNT" 2>/dev/null || true
+  fi
+  if [ -n "$RAM_DEV" ]; then
+    hdiutil detach -force "$RAM_DEV" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$SOCKDIR" ] && [ -d "$SOCKDIR" ]; then
+    rm -rf "$SOCKDIR" 2>/dev/null || true
+  fi
+  rm -f "$STATE_FILE"
+  echo "Stopped RAM PostgreSQL."
+}
+
+cmd_status() {
+  load_state
+  if [ -n "$PGDATA" ] && [ -d "$PGDATA" ] && "$PG_CTL" -D "$PGDATA" status >/dev/null 2>&1; then
+    echo "RUNNING ($PG_URL)"
+  else
+    echo "STOPPED"
+  fi
+}
+
+cmd_cleanup() {
+  cmd_stop
+  for d in /tmp/selecto_go_repo_ram_* /tmp/selecto_go_repo_pgsock_*; do
+    [ -e "$d" ] || continue
+    umount -f "$d" >/dev/null 2>&1 || true
+    rm -rf "$d" 2>/dev/null || true
+  done
+}
+
+cmd_test() {
+  load_state
+  if [ -z "$PG_URL" ]; then
+    echo "RAM PostgreSQL is not running; run 'mise run pg:ram:start' first." >&2
+    exit 1
+  fi
+  SELECTO_GO_REPO_POSTGRES_URL="$PG_URL" go test -race -v ./... "$@"
+}
+
+case "${1:-}" in
+  start) cmd_start ;;
+  stop) cmd_stop ;;
+  status) cmd_status ;;
+  cleanup) cmd_cleanup ;;
+  test) shift; cmd_test "$@" ;;
+  *) echo "Usage: $0 {start|stop|status|cleanup|test}" >&2; exit 2 ;;
+esac
