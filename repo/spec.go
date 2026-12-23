@@ -32,6 +32,9 @@ type ChildSpec struct {
 	// Joined is set when only the parent's join tells which children belong to
 	// it: the association compares fields, has scope keys or goes over a bridge.
 	Joined bool
+	// Owned is set when each child row belongs to one parent row, by the key that
+	// the relationship declares.
+	Owned bool
 }
 
 // Spec is the parsed apex / rim / child-collection tree for a query selection.
@@ -299,9 +302,26 @@ func buildChildren(childPaths map[string][]string, parentDomain *domain.Domain, 
 			Spec:      childSpec,
 			Fixed:     fixed,
 			Joined:    joined,
+			Owned:     ownedByKey(parentDomain, wrel, assoc, parentKey),
 		}
 	}
 	return out, nil
+}
+
+// ownedByKey reports whether the relationship owns its children by a declared
+// key that names one parent row, and the association goes by the same key.
+func ownedByKey(parent *domain.Domain, rel domain.WriteRelationship, assoc domain.Association, parentKey string) bool {
+	childKey := rel.ChildKey
+	if childKey == "" {
+		childKey = rel.ForeignKey
+	}
+	if rel.Ownership != "owned" || childKey == "" || assoc.Through != nil ||
+		assoc.OwnerKey != "" && assoc.OwnerKey != parentKey || assoc.RelatedKey != "" && assoc.RelatedKey != childKey {
+		return false
+	}
+	// A key that several parents may have would mix their children.
+	return parentKey == parent.PrimaryKey() || slices.ContainsFunc(parent.Writes().Operations["upsert"].ConflictTargets,
+		func(target []string) bool { return len(target) == 1 && target[0] == parentKey })
 }
 
 // fixedConditions returns an association's fixed conditions as filters on the

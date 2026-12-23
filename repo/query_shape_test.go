@@ -83,17 +83,25 @@ func orderContract() object {
 // eachBackend runs test on SQLite and, when it is configured, on PostgreSQL.
 func eachBackend(t *testing.T, test func(t *testing.T, session *repo.Session, db *sql.DB)) {
 	t.Helper()
+	eachAdapter(t, func(t *testing.T, adapter selecto.QueryAdapter, db *sql.DB) {
+		session, err := repo.NewSession(adapter, repo.WithTenant(7))
+		if err != nil {
+			t.Fatal(err)
+		}
+		test(t, session, db)
+	})
+}
+
+// eachAdapter is eachBackend for a test that makes its own sessions.
+func eachAdapter(t *testing.T, test func(t *testing.T, adapter selecto.QueryAdapter, db *sql.DB)) {
+	t.Helper()
 	run := func(name string, open func(t *testing.T) (*sql.DB, selecto.QueryAdapter)) {
 		t.Run(name, func(t *testing.T) {
 			db, adapter := open(t)
 			if _, err := db.Exec(orderTables); err != nil {
 				t.Fatal(err)
 			}
-			session, err := repo.NewSession(adapter, repo.WithTenant(7))
-			if err != nil {
-				t.Fatal(err)
-			}
-			test(t, session, db)
+			test(t, adapter, db)
 		})
 	}
 	run("sqlite", func(t *testing.T) (*sql.DB, selecto.QueryAdapter) {

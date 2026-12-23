@@ -321,6 +321,10 @@ func (q *Query) FindCone(ctx context.Context, id any) (*Cone, error) {
 // CreateCone inserts a new root row (and any nested child collections) through
 // selecto-go-updato under session's tenant/transaction scope, then re-loads it
 // as an editable *Cone using reloadFields (or all source fields when empty).
+//
+// A session with a tenant may write a table that all tenants share
+// (writes.scope.shared), but not read it. The cone then holds the stored values of
+// the root's reloadFields as the write returned them, and no row revision.
 func (r *Repo) CreateCone(ctx context.Context, session *Session, attrs map[string]any, reloadFields ...string) (*Cone, error) {
 	if session == nil {
 		return nil, NewError(ErrInvalidArgument, "CreateCone requires a Session", nil)
@@ -331,9 +335,27 @@ func (r *Repo) CreateCone(ctx context.Context, session *Session, attrs map[strin
 	if err != nil {
 		return nil, err
 	}
-	engine, err := session.Engine(d)
+	engine, err := session.writeEngine(d)
 	if err != nil {
 		return nil, err
+	}
+	// What cannot be read back is refused before the row is written.
+	q := r.Query(session)
+	if len(reloadFields) > 0 {
+		q = q.Select(reloadFields...)
+	}
+	spec, err := buildSpec(d, q, modeCone)
+	if err != nil {
+		return nil, err
+	}
+	returning := []string{pk}
+	reload := session.reads(d) || !rootOnly(spec)
+	if reload {
+		if err := session.admitReads(spec, false); err != nil {
+			return nil, err
+		}
+	} else {
+		returning = spec.RootFields
 	}
 	client, err := updato.New(engine)
 	if err != nil {
@@ -341,7 +363,7 @@ func (r *Repo) CreateCone(ctx context.Context, session *Session, attrs map[strin
 	}
 	op := client.Insert(clean).
 		WithContext(session.writeBindings()).
-		Returning(pk).
+		Returning(returning...).
 		ExpectedCardinality(write.ExactlyN(1))
 
 	res, err := op.Execute(ctx)
@@ -358,11 +380,26 @@ func (r *Repo) CreateCone(ctx context.Context, session *Session, attrs map[strin
 	if newID == nil {
 		return nil, NewError(ErrInvalidIdentity, "insert did not return primary key "+pk, map[string]any{"domain": d.Name()})
 	}
-	q := r.Query(session)
-	if len(reloadFields) > 0 {
-		q = q.Select(reloadFields...)
+	if !reload {
+		return writtenCone(&Cone{repo: r, session: session, spec: spec, id: newID}, res)
 	}
 	return q.FindCone(ctx, newID)
+}
+
+// rootOnly reports whether a selection holds nothing but fields of the root.
+func rootOnly(spec *Spec) bool { return len(spec.Rims)+len(spec.Children) == 0 }
+
+// writtenCone is prev with the root fields that a write returned, for a table that
+// the session may write and not read.
+func writtenCone(prev *Cone, result write.Result) (*Cone, error) {
+	if len(result.Rows) != 1 {
+		return nil, NewError(ErrRecordNotFound, "written cone was not returned", map[string]any{"domain": prev.spec.Domain.Name(), "id": prev.id})
+	}
+	row := make(map[string]any, len(prev.spec.RootFields))
+	for _, field := range prev.spec.RootFields {
+		row[field] = result.Rows[0][field]
+	}
+	return &Cone{repo: prev.repo, session: prev.session, spec: prev.spec, id: prev.id, original: deepCloneMap(row), data: row}, nil
 }
 
 func prepareCreateAttrs(d *domain.Domain, policy *RepoPolicy, attrs map[string]any) (map[string]any, error) {

@@ -39,7 +39,7 @@ func (c *Cone) PrepareUpdate(ctx context.Context, proposed map[string]any, opts 
 		return &Plan{cone: c, diff: diff}, nil
 	}
 
-	engine, err := c.session.Engine(c.spec.Domain)
+	engine, err := c.session.writeEngine(c.spec.Domain)
 	if err != nil {
 		return nil, err
 	}
@@ -84,12 +84,19 @@ func (c *Cone) PrepareUpdate(ctx context.Context, proposed map[string]any, opts 
 	}
 	op = op.Where(expr.Eq(pk, c.id)).WithContext(c.session.writeBindings())
 
+	if !c.session.reads(c.spec.Domain) {
+		op = op.Returning(c.spec.RootFields...)
+	}
+
 	revToken := opts.IfMatch
 	if revToken == "" {
 		revToken = c.rowRevision
 	}
 	if revToken != "" {
 		op = op.WithRowRevision(revToken)
+	} else if !c.session.reads(c.spec.Domain) && c.spec.Domain.Writes().RowRevision != nil {
+		// The session could not read the revision that other cones carry.
+		return nil, NewError(ErrRowRevisionRequired, "the session may not read "+c.spec.Domain.Name()+", so its cone has no row revision: pass IfMatch", map[string]any{"domain": c.spec.Domain.Name()})
 	}
 
 	if _, err := op.CompilePortable(ctx); err != nil {
@@ -128,8 +135,12 @@ func (p *Plan) Execute(ctx context.Context) (*Cone, error) {
 	if p.IsNoOp() || p.op == nil {
 		return p.cone, nil
 	}
-	if _, err := p.op.Execute(ctx); err != nil {
+	result, err := p.op.Execute(ctx)
+	if err != nil {
 		return nil, normalizeWriteError(err)
+	}
+	if !p.cone.session.reads(p.cone.spec.Domain) {
+		return writtenCone(p.cone, result)
 	}
 	return reloadCone(ctx, p.cone)
 }

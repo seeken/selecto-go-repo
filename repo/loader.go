@@ -24,7 +24,10 @@ type projectionSlot struct {
 }
 
 func loadTree(ctx context.Context, session *Session, q *Query, spec *Spec, mode queryMode) ([]map[string]any, loadMeta, error) {
-	return loadLevel(ctx, session, q, spec, mode, nil)
+	if err := session.admitReads(spec, false); err != nil {
+		return nil, loadMeta{}, err
+	}
+	return loadLevel(ctx, session, q, spec, mode, nil, false)
 }
 
 func loadLevel(
@@ -34,8 +37,9 @@ func loadLevel(
 	spec *Spec,
 	mode queryMode,
 	extraPreds []expr.Predicate,
+	held bool,
 ) ([]map[string]any, loadMeta, error) {
-	engine, err := session.Engine(spec.Domain)
+	engine, err := session.readEngine(spec.Domain, held)
 	if err != nil {
 		return nil, loadMeta{}, err
 	}
@@ -165,6 +169,7 @@ func loadLevel(
 			cs.Spec,
 			mode,
 			append([]expr.Predicate{expr.In(cs.ChildKey, parentIDs...)}, cs.Fixed...),
+			session.holds(spec, held, cs),
 		)
 		if err != nil {
 			return nil, loadMeta{}, err

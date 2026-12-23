@@ -18,6 +18,43 @@ Governed repository and editable **cone** layer for [`selecto-go`](https://githu
 
 A selection that breaks one of these rules fails with `repo_invalid_argument`, and its details name the field, output or relationship.
 
+## Tenants
+
+A session has a tenant (`WithTenant`), or says that it has none (`WithUnscoped`). With a tenant, every domain that a query or write uses must declare the column that holds it, `source.tenant_field`. Any other domain is refused with `missing_tenant_scope` (HTTP 403) before the first statement. This holds for `Rows`, `Row`, `FindRow`, `Cones`, `FindCone`, `CreateCone` and `Session.Engine`, and for the domain of each selected child collection. There is one exception, below. A to-one relation is part of its root's domain: its rows are limited if its schema declares a tenant field.
+
+A child collection without a tenant column may be read with its parent, at any depth, if the parent's rows are limited to the tenant and own the children:
+
+```json
+"relationships": {"notes": {"ownership": "owned", "parent_key": "id", "child_key": "order_id", "cardinality": "many", "enabled": true, "domain": {}}}
+```
+
+- `ownership` is `owned`, `child_key` is declared, and the association, if there is one, uses the same keys without a join table.
+- `parent_key` is the parent's primary key, or a field that is an upsert conflict target by itself. Two tenants' parents could share any other key, and so their children.
+- The parent declares its tenant column, or is held in the same way by its own parent and is not marked `writes.scope.shared`.
+
+A child that declares a tenant column is limited by that column as well. The rows are reached only through the parents that the query returned; the child's domain is still refused on its own.
+
+For any other domain without a tenant column:
+
+- If its rows belong to tenants, declare the column.
+- If all tenants share the table, read it with an unscoped session. An unscoped session limits no domain, so keep it apart from the session that reads tenants' rows:
+
+```go
+orders, err := repo.NewSession(adapter, repo.WithTenant(7))
+lookups, err := repo.NewSession(adapter, repo.WithUnscoped())
+
+rows, err := ordersRepo.Query(orders).Select("number", "items.sku").Rows(ctx)
+names, err := currenciesRepo.Query(lookups).Select("code", "name").Rows(ctx)
+```
+
+- To write a shared table with a tenant, declare `"writes": {"scope": {"shared": true}}` in its domain. `CreateCone` then returns the stored root fields from the write itself, without child collections, to-one relations or a row revision, because the session may not read the table. If the domain declares `row_revision`, an update of that cone needs `UpdateOptions.IfMatch`.
+
+`Session.RunTransaction` applies the database context declarations of the session's adapter. With a tenant binding, the session's tenant is compared with the context before the transaction begins. An unscoped session names no tenant, so there a binding refuses the transaction unless `TransactionOptions.Tenant` is set.
+
+### Migrating
+
+Sessions with a tenant used to read and write a domain without a tenant column unlimited. For each domain that `missing_tenant_scope` names, choose one of the three ways above.
+
 ## HTTP Helpers (`repo/repohttp`)
 
 Zero-dependency `net/http` helpers map every refusal code (`repo.HTTPStatus`) to canonical statuses (`403`, `404`, `409`, `412`, `422`, `428`) and validate strong `If-Match` / `ETag` revision headers.
