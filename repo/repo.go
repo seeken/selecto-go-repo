@@ -335,8 +335,7 @@ func (r *Repo) CreateCone(ctx context.Context, session *Session, attrs map[strin
 	if err != nil {
 		return nil, err
 	}
-	engine, err := session.writeEngine(d)
-	if err != nil {
+	if _, err := session.writeEngine(d); err != nil {
 		return nil, err
 	}
 	// What cannot be read back is refused before the row is written.
@@ -356,6 +355,22 @@ func (r *Repo) CreateCone(ctx context.Context, session *Session, attrs map[strin
 		}
 	} else {
 		returning = spec.RootFields
+	}
+	err = session.readsParents(d, func(name string) bool {
+		items, many := toMapSlice(clean[name])
+		_, one := clean[name].(map[string]any)
+		return one || many && len(items) > 0
+	})
+	if err != nil {
+		return nil, err
+	}
+	limited, err := session.limitCreates(d, []map[string]any{clean})
+	if err != nil {
+		return nil, err
+	}
+	engine, err := session.writeEngine(limited)
+	if err != nil {
+		return nil, err
 	}
 	client, err := updato.New(engine)
 	if err != nil {

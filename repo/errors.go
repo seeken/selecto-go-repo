@@ -120,7 +120,7 @@ func HTTPStatus(err error) int {
 		ErrMissingTenant, ErrHostBoundField, fault.ErrMissingTenantScope, fault.ErrTenantMismatch:
 		return http.StatusForbidden
 	case ErrIdentityChange, ErrUnknownField, ErrUnknownRelationship, ErrQueryNotUpdatable,
-		ErrInvalidRowRevision, ErrMissingRequiredField,
+		ErrInvalidRowRevision, ErrMissingRequiredField, fault.ErrQueryRuleViolation,
 		fault.ErrInvalidWrite, fault.ErrInvalidGraph, fault.ErrDatabaseCheckViolation,
 		fault.ErrDatabaseForeignKeyViolation, fault.ErrDatabaseNotNullViolation:
 		return http.StatusUnprocessableEntity

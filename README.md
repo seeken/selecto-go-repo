@@ -18,6 +18,22 @@ Governed repository and editable **cone** layer for [`selecto-go`](https://githu
 
 A selection that breaks one of these rules fails with `repo_invalid_argument`, and its details name the field, output or relationship.
 
+## Writing Child Collections
+
+A write keeps every child inside its association, so a stored child is always one that the collection then holds. The rule covers fixed values (`where`), compared fields (`conditions`), authored scope keys and join tables. It holds for `Update` and for the nested collections of `CreateCone`, and a refusal leaves the parent and all children as they were.
+
+| Write | Refusal |
+| --- | --- |
+| A new or changed child is outside the association | `query_rule_violation` (422) |
+| A changed or deleted child has left the association since the cone was loaded, or the parent's compared value has changed | `cardinality_mismatch` (409) |
+| A new child lacks a field that the association fixes or compares, or a new parent lacks the field that its new children are compared with | `repo_missing_required_field` (422), before the first statement |
+| The session may not read the parent that the children are compared with | `missing_tenant_scope` (403), before the first statement |
+
+- The package never fills in a missing value: supply it, also when it is fixed.
+- When one update changes the parent's compared field too, the children are compared with the new value.
+- A new child has no row in a join table yet, so a collection that goes over one takes updates and deletes only. The same holds if the association fixes or compares a field that the child's domain does not declare. For these collections, the parent is queried just before the write.
+- Below the first level, `CreateCone` compares children with one parent value per collection. Parents with different values are refused with `repo_invalid_argument`.
+
 ## Tenants
 
 A session has a tenant (`WithTenant`), or says that it has none (`WithUnscoped`). With a tenant, every domain that a query or write uses must declare the column that holds it, `source.tenant_field`. Any other domain is refused with `missing_tenant_scope` (HTTP 403) before the first statement. This holds for `Rows`, `Row`, `FindRow`, `Cones`, `FindCone`, `CreateCone` and `Session.Engine`, and for the domain of each selected child collection. There is one exception, below. A to-one relation is part of its root's domain: its rows are limited if its schema declares a tenant field.

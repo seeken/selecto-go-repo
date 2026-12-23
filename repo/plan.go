@@ -17,6 +17,7 @@ type Plan struct {
 	diff      *DiffResult
 	op        *updato.Operation
 	useAnchor bool
+	checks    []relatedCheck
 }
 
 // Diff returns the underlying pure DiffResult.
@@ -39,7 +40,14 @@ func (c *Cone) PrepareUpdate(ctx context.Context, proposed map[string]any, opts 
 		return &Plan{cone: c, diff: diff}, nil
 	}
 
-	engine, err := c.session.writeEngine(c.spec.Domain)
+	if _, err := c.session.writeEngine(c.spec.Domain); err != nil {
+		return nil, err
+	}
+	limited, err := c.limitChanges(ctx, diff)
+	if err != nil {
+		return nil, err
+	}
+	engine, err := c.session.writeEngine(limited.domain)
 	if err != nil {
 		return nil, err
 	}
@@ -82,7 +90,7 @@ func (c *Cone) PrepareUpdate(ctx context.Context, proposed map[string]any, opts 
 		op = client.Update(values).
 			ExpectedCardinality(write.ExactlyN(1))
 	}
-	op = op.Where(expr.Eq(pk, c.id)).WithContext(c.session.writeBindings())
+	op = op.Where(append(limited.root, expr.Eq(pk, c.id))...).WithContext(c.session.writeBindings())
 
 	if !c.session.reads(c.spec.Domain) {
 		op = op.Returning(c.spec.RootFields...)
@@ -108,6 +116,7 @@ func (c *Cone) PrepareUpdate(ctx context.Context, proposed map[string]any, opts 
 		diff:      diff,
 		op:        &op,
 		useAnchor: useAnchor,
+		checks:    limited.checks,
 	}, nil
 }
 
@@ -134,6 +143,17 @@ func (p *Plan) Preview(ctx context.Context) (write.Preview, error) {
 func (p *Plan) Execute(ctx context.Context) (*Cone, error) {
 	if p.IsNoOp() || p.op == nil {
 		return p.cone, nil
+	}
+	if len(p.checks) > 0 {
+		engine, err := p.cone.session.readEngine(p.cone.spec.Domain, false)
+		if err != nil {
+			return nil, err
+		}
+		for _, check := range p.checks {
+			if err := check.match(ctx, p.cone, engine); err != nil {
+				return nil, err
+			}
+		}
 	}
 	result, err := p.op.Execute(ctx)
 	if err != nil {
