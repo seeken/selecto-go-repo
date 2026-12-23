@@ -34,7 +34,7 @@ A write keeps every child inside its association, so a stored child is always on
 - A new child may give its own tenant. A session with a tenant stores its own, and refuses another one in an update with `repo_scope_change_forbidden` (403).
 - If both domains declare a `tenant_field`, a session `WithUnscoped` writes only children that have their parent's tenant. A new child then has to give it: without one it is refused with `repo_missing_required_field`, and with another one with `tenant_mismatch` (403), or `repo_scope_change_forbidden` if the cone holds the parent's tenant.
 - When one update changes the parent's compared field too, the children are compared with the new value.
-- A new child has no row in a join table yet, so a collection that goes over one takes updates and deletes only. The same holds if the association fixes or compares a field that the child's domain does not declare. For these collections, the parent is queried just before the write.
+- A new child has no row in a join table yet, so a collection that goes over one takes updates and deletes only. The same holds if the association fixes or compares a field that the child's domain does not declare. For these collections, the parent is queried just before the write, in a transaction of its own. To have the query and the write in one transaction, load and update the cone inside `Session.RunTransaction`.
 - Below the first level, `CreateCone` compares children with one parent value per collection. Parents with different values are refused with `repo_invalid_argument`.
 
 ## Tenants
