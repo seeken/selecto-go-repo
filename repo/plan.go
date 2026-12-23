@@ -51,6 +51,11 @@ func (c *Cone) PrepareUpdate(ctx context.Context, proposed map[string]any, opts 
 	if err != nil {
 		return nil, err
 	}
+	for _, check := range limited.checks {
+		if engine, err = check.limit(c, engine); err != nil {
+			return nil, err
+		}
+	}
 	client, err := updato.New(engine)
 	if err != nil {
 		return nil, normalizeWriteError(err)
@@ -144,6 +149,7 @@ func (p *Plan) Execute(ctx context.Context) (*Cone, error) {
 	if p.IsNoOp() || p.op == nil {
 		return p.cone, nil
 	}
+	// The statements that write the children decide, but this names the child.
 	if len(p.checks) > 0 {
 		engine, err := p.cone.session.readEngine(p.cone.spec.Domain, false)
 		if err != nil {
@@ -203,6 +209,7 @@ func reloadCone(ctx context.Context, prev *Cone) (*Cone, error) {
 		spec:           prev.spec,
 		id:             rows[0][pk],
 		rowRevision:    rev,
+		held:           prev.spec.heldOf(meta, 0),
 		childRevisions: childRevs,
 		original:       deepCloneMap(rows[0]),
 		data:           deepCloneMap(rows[0]),

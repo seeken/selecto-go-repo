@@ -296,19 +296,25 @@ func TestChildWritesCompareWithChangedParent(t *testing.T) {
 	})
 }
 
+// undeclaredKind describes sales whose lines are goods, by a field that only the
+// parent's side declares.
+func undeclaredKind() object {
+	sale := saleContract(object{"where": object{"kind": "goods"}})
+	line := lineDomain(sale)
+	delete(line["source"].(object)["columns"].(object), "kind")
+	delete(line["writes"].(object)["fields"].(object), "kind")
+	line["source"].(object)["fields"] = []any{"id", "sale_id", "qty", "region", "sku"}
+	sale["schemas"].(object)["lines"] = object{
+		"source_table": "lines", "primary_key": "id", "associations": object{}, "fields": []any{"id", "sale_id", "kind"}, "columns": object{"id": typed("integer"), "sale_id": typed("integer"), "kind": typed("string")},
+	}
+	return sale
+}
+
 // What only a query on the parent relates is matched, and new children, which
 // it cannot show to be related, are refused.
 func TestChildWritesThroughQueriedAssociation(t *testing.T) {
 	ctx := context.Background()
 	through := object{"through": object{"table": "picks", "owner_key": "sale_ref", "related_key": "line_ref"}, "related_key": "id"}
-	undeclared := saleContract(object{"where": object{"kind": "goods"}})
-	line := lineDomain(undeclared)
-	delete(line["source"].(object)["columns"].(object), "kind")
-	delete(line["writes"].(object)["fields"].(object), "kind")
-	line["source"].(object)["fields"] = []any{"id", "sale_id", "qty", "region", "sku"}
-	undeclared["schemas"].(object)["lines"] = object{
-		"source_table": "lines", "primary_key": "id", "associations": object{}, "fields": []any{"id", "sale_id", "kind"}, "columns": object{"id": typed("integer"), "sale_id": typed("integer"), "kind": typed("string")},
-	}
 	for _, test := range []struct {
 		name     string
 		contract object
@@ -316,7 +322,7 @@ func TestChildWritesThroughQueriedAssociation(t *testing.T) {
 		code     fault.Code
 	}{
 		{"join table", saleContract(through), "DELETE FROM picks WHERE line_ref = 2", fault.ErrQueryRuleViolation},
-		{"undeclared field", undeclared, "UPDATE lines SET kind = 'fee' WHERE id = 2", repo.ErrMissingRequiredField},
+		{"undeclared field", undeclaredKind(), "UPDATE lines SET kind = 'fee' WHERE id = 2", repo.ErrMissingRequiredField},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			sales := repo.Define(parseContract(t, test.contract))

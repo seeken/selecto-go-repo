@@ -50,6 +50,64 @@ type Spec struct {
 	Rims                   map[string]*RimSpec
 	Children               map[string]*ChildSpec
 	UpdatableRelationships []string
+	// Withheld are the stored fields that the root domain withholds on the path of
+	// this level. A selection cannot make them part of a cone.
+	Withheld []string
+	// matched are the withheld keys that children are matched by. They are read with
+	// the rows and are not part of them.
+	matched []string
+}
+
+// level is a place in the tree of a query: the domain that the query is for, and
+// the path from its root, with a dot at the end, or empty.
+type level struct {
+	root *domain.Domain
+	path string
+}
+
+// withholds reports whether the root domain hides, internalizes or redacts the
+// field on the path of the level. What the root domain cannot resolve is open.
+func (l level) withholds(field string) bool {
+	resolved, err := l.root.ResolveAssociationField(l.root.FullPath(l.path + field))
+	return err == nil && resolved.Column.Internal
+}
+
+// withheldOf returns the stored fields of a relation that the level withholds.
+func (l level) withheldOf(relation domain.Relation) []string {
+	return slices.DeleteFunc(slices.Clone(relation.Fields), func(field string) bool {
+		return relation.Columns[field].Computed != nil || !l.withholds(field)
+	})
+}
+
+// heldOf returns the withheld values that were read with a row of a cone.
+func (s *Spec) heldOf(meta loadMeta, row int) map[string]any {
+	held := make(map[string]any, len(s.Withheld))
+	for _, field := range s.Withheld {
+		if value, read := meta.compared[row][field]; read {
+			held[field] = value
+		}
+	}
+	return held
+}
+
+// checkPublic refuses what a query may not do with a withheld field. A read-only
+// query may still select one of the root or a to-one relation by its name.
+func checkPublic(d *domain.Domain, q *Query, mode queryMode) error {
+	top := level{root: d}
+	if pk := d.Source().PrimaryKey; pk != "" && top.withholds(pk) {
+		return NewError(ErrInvalidArgument, "the domain must declare a public primary key", map[string]any{"domain": d.Name()})
+	}
+	for _, field := range q.selected {
+		if top.withholds(field) && (mode == modeCone || crossesToMany(d, d.FullPath(field))) {
+			return NewError(ErrQueryNotUpdatable, "field "+field+" is not a public field of this domain", map[string]any{"field": field, "reason": "private_field_selection"})
+		}
+	}
+	for _, order := range q.orderBy {
+		if order.Expr.Kind == expr.KindField && top.withholds(order.Expr.Name) {
+			return NewError(ErrInvalidArgument, "field "+order.Expr.Name+" is not a public field of this domain", map[string]any{"field": order.Expr.Name})
+		}
+	}
+	return nil
 }
 
 type queryMode int
@@ -74,6 +132,9 @@ func buildSpec(d *domain.Domain, q *Query, mode queryMode) (*Spec, error) {
 			return nil, NewError(ErrQueryNotUpdatable, "direct to-many WHERE filters are not allowed on editable cones; use Rows() or WhereExists", map[string]any{"reason": "to_many_filter"})
 		}
 	}
+	if err := checkPublic(d, q, mode); err != nil {
+		return nil, err
+	}
 	groups := requiredGroups(d)
 	if mode == modeCone && len(groups) > 0 {
 		return nil, NewError(ErrQueryNotUpdatable, "cones cannot be loaded from a domain with required_group_by; use Rows() instead", map[string]any{"reason": "group_by"})
@@ -86,8 +147,9 @@ func buildSpec(d *domain.Domain, q *Query, mode queryMode) (*Spec, error) {
 	fields := q.selected
 	if len(fields) == 0 && len(q.selectExprs) == 0 {
 		if fields = groups; len(groups) == 0 {
-			fields = append([]string(nil), d.Source().Fields...)
+			fields = d.Source().Fields
 		}
+		fields = slices.DeleteFunc(slices.Clone(fields), level{root: d}.withholds)
 	}
 	// A collapsed query returns no single root row per result, so nothing may
 	// be selected beside what the caller asked for.
@@ -97,7 +159,7 @@ func buildSpec(d *domain.Domain, q *Query, mode queryMode) (*Spec, error) {
 			fields = append(slices.Clone(fields), field)
 		}
 	}
-	spec, err := buildSpecForDomain(d, fields, q.selectExprs, collapsed, mode)
+	spec, err := buildSpecForDomain(level{root: d}, d, fields, q.selectExprs, collapsed, mode)
 	if err != nil {
 		return nil, err
 	}
@@ -107,7 +169,7 @@ func buildSpec(d *domain.Domain, q *Query, mode queryMode) (*Spec, error) {
 	return spec, nil
 }
 
-func buildSpecForDomain(d *domain.Domain, fields []string, rawExprs []expr.Expr, collapsed bool, mode queryMode) (*Spec, error) {
+func buildSpecForDomain(at level, d *domain.Domain, fields []string, rawExprs []expr.Expr, collapsed bool, mode queryMode) (*Spec, error) {
 	src := d.Source()
 	pk := src.PrimaryKey
 	known := map[string]bool{}
@@ -161,12 +223,13 @@ func buildSpecForDomain(d *domain.Domain, fields []string, rawExprs []expr.Expr,
 	if err != nil {
 		return nil, err
 	}
-	children, err := buildChildren(childPaths, d, assocs, writeRels, mode)
+	children, err := buildChildren(at, childPaths, d, assocs, writeRels, mode)
 	if err != nil {
 		return nil, err
 	}
 
 	// Children are matched to their parent by its key.
+	var matched []string
 	for _, name := range sortedNames(children) {
 		key := children[name].ParentKey
 		if containsStr(rootFields, key) || slices.ContainsFunc(rawExprs, func(e expr.Expr) bool { return isPlainField(e) && e.Name == key }) {
@@ -174,6 +237,12 @@ func buildSpecForDomain(d *domain.Domain, fields []string, rawExprs []expr.Expr,
 		}
 		if collapsed {
 			return nil, NewError(ErrInvalidArgument, "relationship "+name+" needs "+key+" to be selected when rows are grouped, distinct or aggregated", map[string]any{"relationship": name, "field": key})
+		}
+		if at.withholds(key) {
+			if !slices.Contains(matched, key) {
+				matched = append(matched, key)
+			}
+			continue
 		}
 		rootFields = append([]string{key}, rootFields...)
 	}
@@ -195,6 +264,8 @@ func buildSpecForDomain(d *domain.Domain, fields []string, rawExprs []expr.Expr,
 		Rims:                   rims,
 		Children:               children,
 		UpdatableRelationships: updatable,
+		Withheld:               at.withheldOf(src),
+		matched:                matched,
 	}
 	if err := checkOutputNames(spec); err != nil {
 		return nil, err
@@ -260,7 +331,7 @@ func buildRimNode(relName string, assoc domain.Association, schema domain.Relati
 	}, nil
 }
 
-func buildChildren(childPaths map[string][]string, parentDomain *domain.Domain, assocs map[string]domain.Association, writeRels map[string]domain.WriteRelationship, mode queryMode) (map[string]*ChildSpec, error) {
+func buildChildren(at level, childPaths map[string][]string, parentDomain *domain.Domain, assocs map[string]domain.Association, writeRels map[string]domain.WriteRelationship, mode queryMode) (map[string]*ChildSpec, error) {
 	out := map[string]*ChildSpec{}
 	for relName, subPaths := range childPaths {
 		wrel, hasWRel := writeRels[relName]
@@ -279,7 +350,11 @@ func buildChildren(childPaths map[string][]string, parentDomain *domain.Domain, 
 		if childKey == "" {
 			childKey = assoc.RelatedKey
 		}
-		childSpec, err := buildSpecForDomain(wrel.Domain, subPaths, nil, false, mode)
+		below := level{root: at.root, path: at.path + relName + "."}
+		if below.withholds(wrel.Domain.Source().PrimaryKey) || below.withholds(childKey) {
+			return nil, NewError(ErrInvalidArgument, "relationship "+relName+" needs a public primary key and parent key", map[string]any{"relationship": relName})
+		}
+		childSpec, err := buildSpecForDomain(below, wrel.Domain, subPaths, nil, false, mode)
 		if err != nil {
 			return nil, err
 		}

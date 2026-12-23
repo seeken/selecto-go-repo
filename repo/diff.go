@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -91,7 +92,7 @@ func Diff(cone *Cone, proposed map[string]any, opts UpdateOptions) (*DiffResult,
 
 		// 2. Tenant scope field: must not change.
 		if tenantField != "" && key == tenantField {
-			if !valuesEqual(cone.original[tenantField], newVal) {
+			if owner, _ := cone.stored(tenantField); !valuesEqual(owner, newVal) {
 				return nil, NewError(ErrScopeChangeForbidden, "cannot modify tenant scope field "+tenantField, map[string]any{"field": tenantField})
 			}
 			continue
@@ -126,7 +127,7 @@ func Diff(cone *Cone, proposed map[string]any, opts UpdateOptions) (*DiffResult,
 		}
 
 		// 6. Scalar field on root.
-		if !spec.SelectedRootFields[key] {
+		if !spec.SelectedRootFields[key] && !slices.Contains(spec.Withheld, key) {
 			if _, known := d.Source().Columns[key]; !known {
 				return nil, NewError(ErrUnknownField, "unknown field "+key, map[string]any{"field": key})
 			}
@@ -134,7 +135,7 @@ func Diff(cone *Cone, proposed map[string]any, opts UpdateOptions) (*DiffResult,
 			return nil, NewError(ErrFieldNotUpdatable, "field "+key+" was not selected into this cone", map[string]any{"field": key, "reason": "not_selected"})
 		}
 
-		if valuesEqual(cone.original[key], newVal) {
+		if value, known := cone.stored(key); known && valuesEqual(value, newVal) {
 			continue
 		}
 
@@ -398,14 +399,14 @@ func prepareChildCreate(cone *Cone, cs *ChildSpec, item map[string]any) (map[str
 			return nil, NewError(ErrRelationshipNotWritable, "cannot set read-only rim "+key+" on child "+cs.Name, map[string]any{"relationship": key, "reason": "rim_read_only"})
 		}
 		if key == cs.ChildKey {
-			if !valuesEqual(cone.original[cs.ParentKey], val) {
+			if owner, _ := cone.stored(cs.ParentKey); !valuesEqual(owner, val) {
 				return nil, NewError(ErrParentReassignmentForbidden, "cannot assign child "+cs.Name+" to a different parent", map[string]any{"relationship": cs.Name, "field": key})
 			}
 			continue
 		}
 		if tenantField != "" && key == tenantField {
 			scoped := cone.session != nil && !cone.session.unscoped
-			owner, known := cone.original[tenantFieldFor(cone.spec.Domain)]
+			owner, known := cone.stored(tenantFieldFor(cone.spec.Domain))
 			if scoped {
 				owner, known = cone.session.tenant, true
 			}
@@ -432,7 +433,7 @@ func prepareChildCreate(cone *Cone, cs *ChildSpec, item map[string]any) (map[str
 	if cone.repo != nil {
 		if binds := cone.repo.policy.BindOnCreate[cs.Name]; len(binds) > 0 {
 			for childField, parentField := range binds {
-				if pv, ok := cone.original[parentField]; ok {
+				if pv, ok := cone.stored(parentField); ok {
 					out[childField] = pv
 				}
 			}
@@ -476,13 +477,13 @@ func diffChildRow(cs *ChildSpec, origRow, item map[string]any) (map[string]any, 
 			}
 			continue
 		}
-		if !cs.Spec.SelectedRootFields[key] {
+		if !cs.Spec.SelectedRootFields[key] && !slices.Contains(cs.Spec.Withheld, key) {
 			if _, known := cd.Source().Columns[key]; !known {
 				return nil, false, NewError(ErrUnknownField, "unknown field "+key+" on child "+cs.Name, map[string]any{"relationship": cs.Name, "field": key})
 			}
 			return nil, false, NewError(ErrFieldNotUpdatable, "child field "+key+" was not selected", map[string]any{"relationship": cs.Name, "field": key, "reason": "not_selected"})
 		}
-		if valuesEqual(origRow[key], val) {
+		if value, known := origRow[key]; known && valuesEqual(value, val) {
 			continue
 		}
 		if _, isHB := hostBound[key]; isHB {

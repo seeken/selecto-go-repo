@@ -15,7 +15,8 @@ type loadMeta struct {
 	rootRevisions  []string
 	childRevisions []map[string]map[string]string
 	// compared are the values of each row's compared fields, which are read to
-	// attach children to their parents and are not part of the row.
+	// attach children to their parents, or to compare the writes of a cone with, and
+	// are not part of the row.
 	compared []map[string]any
 }
 
@@ -32,7 +33,11 @@ func loadTree(ctx context.Context, session *Session, q *Query, spec *Spec, mode 
 	if err := session.admitReads(spec, false); err != nil {
 		return nil, loadMeta{}, err
 	}
-	return loadLevel(ctx, session, q, spec, mode, nil, false, nil)
+	var held []string
+	if mode == modeCone {
+		held = spec.Withheld
+	}
+	return loadLevel(ctx, session, q, spec, mode, nil, false, held)
 }
 
 func loadLevel(
@@ -45,6 +50,11 @@ func loadLevel(
 	held bool,
 	compared []string,
 ) ([]map[string]any, loadMeta, error) {
+	for _, key := range spec.matched {
+		if !slices.Contains(compared, key) {
+			compared = append(slices.Clip(compared), key)
+		}
+	}
 	compared, err := session.comparedFields(spec, compared)
 	if err != nil {
 		return nil, loadMeta{}, err
@@ -157,10 +167,16 @@ func loadLevel(
 
 	for _, relName := range sortedNames(spec.Children) {
 		cs := spec.Children[relName]
+		parentKey := func(row int) any {
+			if value, shown := rows[row][cs.ParentKey]; shown {
+				return value
+			}
+			return meta.compared[row][cs.ParentKey]
+		}
 		parentIDs := make([]any, 0, len(rows))
 		seenID := map[string]bool{}
-		for _, r := range rows {
-			pv := r[cs.ParentKey]
+		for i := range rows {
+			pv := parentKey(i)
 			if pv == nil {
 				continue
 			}
@@ -234,7 +250,7 @@ func loadLevel(
 		}
 
 		for i, r := range rows {
-			pKey := groupKey(r[cs.ParentKey], meta.compared[i], tenants.parent)
+			pKey := groupKey(parentKey(i), meta.compared[i], tenants.parent)
 			list := grouped[pKey]
 			if list == nil {
 				list = []map[string]any{}

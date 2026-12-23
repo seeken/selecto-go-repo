@@ -243,7 +243,10 @@ type Cone struct {
 	rowRevision    string
 	childRevisions map[string]map[string]string
 	original       map[string]any
-	data           map[string]any
+	// held are the stored values of the root's withheld fields, which writes are
+	// compared with and nobody is shown.
+	held map[string]any
+	data map[string]any
 }
 
 // ID returns the cone root's primary key value.
@@ -257,6 +260,15 @@ func (c *Cone) Data() map[string]any { return deepCloneMap(c.data) }
 
 // Original returns a deep clone of the immutable baseline snapshot.
 func (c *Cone) Original() map[string]any { return deepCloneMap(c.original) }
+
+// stored returns a root value that the cone loaded, shown or not.
+func (c *Cone) stored(field string) (any, bool) {
+	if value, shown := c.original[field]; shown {
+		return value, true
+	}
+	value, held := c.held[field]
+	return value, held
+}
 
 // UpdatableRelationships returns the sorted names of selected writable child relationships.
 func (c *Cone) UpdatableRelationships() []string {
@@ -293,6 +305,7 @@ func (q *Query) Cones(ctx context.Context) ([]*Cone, error) {
 			spec:           spec,
 			id:             row[spec.PrimaryKey],
 			rowRevision:    rev,
+			held:           spec.heldOf(meta, i),
 			childRevisions: childRevs,
 			original:       deepCloneMap(row),
 			data:           deepCloneMap(row),

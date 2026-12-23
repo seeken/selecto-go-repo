@@ -3,6 +3,7 @@ package repo
 import (
 	"context"
 	"slices"
+	"strings"
 
 	selecto "github.com/seeken/selecto-go"
 	"github.com/seeken/selecto-go/domain"
@@ -319,6 +320,9 @@ func (s *Session) readsParents(d *domain.Domain, written func(name string) bool)
 type relatedCheck struct {
 	child *ChildSpec
 	ids   []any
+	// rejoined: the same update writes the join table too, perhaps before the
+	// children, so only the rows before the update tell which children it may write.
+	rejoined bool
 }
 
 // limitedChanges is how the associations of the written children limit an update.
@@ -391,6 +395,11 @@ func (c *Cone) limitChanges(ctx context.Context, diff *DiffResult) (*limitedChan
 		check := relatedCheck{child: cs}
 		for _, row := range slices.Concat(delta.Updates, delta.Deletes) {
 			check.ids = append(check.ids, row[cs.Spec.PrimaryKey])
+		}
+		if r.through != nil {
+			for other := range diff.Children {
+				check.rejoined = check.rejoined || unqualified(c.spec.Children[other].Domain.SourceTable()) == unqualified(r.through.Table)
+			}
 		}
 		limited.checks = append(limited.checks, check)
 	}
@@ -472,9 +481,24 @@ func (c *Cone) storedValues(ctx context.Context, fields []string) (map[string]an
 	return values, nil
 }
 
+func unqualified(table string) string { return table[strings.LastIndex(table, ".")+1:] }
+
+// limit returns engine with the children limited, in the statements that write them,
+// to those that the association joins to the cone's parent.
+func (check relatedCheck) limit(c *Cone, engine *selecto.Engine) (*selecto.Engine, error) {
+	if check.rejoined {
+		return engine, nil
+	}
+	name, key := check.child.Name, check.child.Spec.PrimaryKey
+	parent, _ := c.stored(check.child.ParentKey)
+	return engine.WithGraphMembers(name, key, engine.Query().
+		SelectExpr(expr.Field(name+"."+key).As("selecto_child")).
+		Where(expr.Eq(check.child.ParentKey, parent)))
+}
+
 // match refuses to change or delete children that the association does not join.
 func (check relatedCheck) match(ctx context.Context, c *Cone, engine *selecto.Engine) error {
-	parent := c.original[check.child.ParentKey]
+	parent, _ := c.stored(check.child.ParentKey)
 	related, err := loadRelatedPairs(ctx, c.session, engine, check.child, []any{parent})
 	if err != nil {
 		return err
