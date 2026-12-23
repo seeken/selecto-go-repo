@@ -27,9 +27,32 @@ type relatedChild struct {
 	undeclared []string
 	through    *domain.AssociationThrough
 	relatedKey string
+	// tenant is the child's tenant field where the parent's tenant is required of it.
+	tenant string
 }
 
-func relatedChildOf(parent *domain.Domain, name string, rel domain.WriteRelationship) relatedChild {
+// tenantPair names the tenant columns of a parent and its children. The core's
+// join compares them although the association names no scope keys.
+type tenantPair struct{ parent, child string }
+
+func tenantPairOf(parent, child *domain.Domain, assoc domain.Association) tenantPair {
+	pair := tenantPair{parent: parent.Source().TenantField, child: child.Source().TenantField}
+	if pair.child == "" {
+		pair.child = parent.Schemas()[assoc.Queryable].TenantField
+	}
+	// A parent with a second tenant column for its writes pairs by name.
+	if scope := parent.Writes().Scope.Tenant.FieldID(); scope != "" && (pair.parent == "" || pair.child == scope) {
+		pair.parent = scope
+	}
+	if pair.parent == "" || pair.child == "" {
+		return tenantPair{}
+	}
+	return pair
+}
+
+// relatedChildOf describes a relationship for writes. The session's own tenant
+// limits parents and children alike, so only an unscoped one compares theirs.
+func (s *Session) relatedChildOf(parent *domain.Domain, name string, rel domain.WriteRelationship) relatedChild {
 	assoc := parent.Source().Associations[name]
 	r := relatedChild{name: name, parent: parent, child: rel.Domain, childKey: rel.ChildKey, through: assoc.Through, relatedKey: assoc.RelatedKey}
 	if r.childKey == "" {
@@ -54,6 +77,12 @@ func relatedChildOf(parent *domain.Domain, name string, rel domain.WriteRelation
 	conditions := slices.Clone(assoc.Conditions)
 	if assoc.Through == nil && assoc.SourceScopeKey != "" && assoc.TargetScopeKey != "" {
 		conditions = append(conditions, domain.JoinCondition{Left: assoc.SourceScopeKey, Op: "eq", Right: assoc.TargetScopeKey})
+	}
+	if pair := tenantPairOf(parent, rel.Domain, assoc); s.unscoped && pair.parent != "" {
+		if equal := (domain.JoinCondition{Left: pair.parent, Op: "eq", Right: pair.child}); !slices.Contains(conditions, equal) {
+			conditions = append(conditions, equal)
+		}
+		r.tenant = pair.child
 	}
 	for _, condition := range conditions {
 		if declares(condition.Right) {
@@ -89,7 +118,7 @@ func (r relatedChild) admitCreates(rows []map[string]any) error {
 	}
 	hostBound := r.child.Writes().HostBoundFields
 	for _, field := range r.required {
-		if _, bound := hostBound[field]; bound || field == r.childKey || field == tenantFieldFor(r.child) {
+		if _, bound := hostBound[field]; bound || field == r.childKey || field == tenantFieldFor(r.child) && field != r.tenant {
 			continue
 		}
 		for _, row := range rows {
@@ -220,7 +249,7 @@ func (s *Session) limitCreates(d *domain.Domain, rows []map[string]any) (*domain
 		if err != nil {
 			return nil, err
 		}
-		if related := relatedChildOf(d, name, rel); related.limited() {
+		if related := s.relatedChildOf(d, name, rel); related.limited() {
 			if err := related.admitCreates(items); err != nil {
 				return nil, err
 			}
@@ -279,7 +308,7 @@ func (s *Session) readsParents(d *domain.Domain, written func(name string) bool)
 	relationships := d.Writes().Relationships
 	for _, name := range sortedNames(relationships) {
 		rel := relationships[name]
-		if rel.Domain != nil && written(name) && relatedChildOf(d, name, rel).comparesParent() {
+		if rel.Domain != nil && written(name) && s.relatedChildOf(d, name, rel).comparesParent() {
 			return missingTenantColumn(d, false)
 		}
 	}
@@ -307,7 +336,7 @@ func (c *Cone) limitChanges(ctx context.Context, diff *DiffResult) (*limitedChan
 	related := map[string]relatedChild{}
 	var fields []string
 	for _, name := range sortedNames(diff.Children) {
-		r := relatedChildOf(d, name, c.spec.Children[name].RelSpec)
+		r := c.session.relatedChildOf(d, name, c.spec.Children[name].RelSpec)
 		if !r.limited() {
 			continue
 		}

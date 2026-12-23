@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strconv"
 
 	selecto "github.com/seeken/selecto-go"
 	"github.com/seeken/selecto-go/expr"
@@ -13,11 +14,15 @@ import (
 type loadMeta struct {
 	rootRevisions  []string
 	childRevisions []map[string]map[string]string
+	// compared are the values of each row's compared fields, which are read to
+	// attach children to their parents and are not part of the row.
+	compared []map[string]any
 }
 
 type projectionSlot struct {
 	rootField string
 	rimPath   []string
+	compared  string
 	rawAlias  string
 	// column is the position of the value in a result row.
 	column int
@@ -27,7 +32,7 @@ func loadTree(ctx context.Context, session *Session, q *Query, spec *Spec, mode 
 	if err := session.admitReads(spec, false); err != nil {
 		return nil, loadMeta{}, err
 	}
-	return loadLevel(ctx, session, q, spec, mode, nil, false)
+	return loadLevel(ctx, session, q, spec, mode, nil, false, nil)
 }
 
 func loadLevel(
@@ -38,7 +43,12 @@ func loadLevel(
 	mode queryMode,
 	extraPreds []expr.Predicate,
 	held bool,
+	compared []string,
 ) ([]map[string]any, loadMeta, error) {
+	compared, err := session.comparedFields(spec, compared)
+	if err != nil {
+		return nil, loadMeta{}, err
+	}
 	engine, err := session.readEngine(spec.Domain, held)
 	if err != nil {
 		return nil, loadMeta{}, err
@@ -53,6 +63,10 @@ func loadLevel(
 		slots = append(slots, projectionSlot{rootField: f})
 	}
 	collectRimSlots("", nil, spec.Rims, &selectFields, &slots)
+	for _, f := range compared {
+		selectFields = append(selectFields, f)
+		slots = append(slots, projectionSlot{compared: f})
+	}
 
 	if len(selectFields) > 0 {
 		sq = sq.Select(selectFields...)
@@ -107,11 +121,13 @@ func loadLevel(
 	meta := loadMeta{
 		rootRevisions:  append([]string(nil), result.RowRevisions...),
 		childRevisions: make([]map[string]map[string]string, len(result.Rows)),
+		compared:       make([]map[string]any, len(result.Rows)),
 	}
 
 	for rowIdx, rawRow := range result.Rows {
 		m := make(map[string]any, len(spec.RootFields)+len(spec.Rims)+len(spec.Children))
 		rimBuckets := map[string]map[string]any{}
+		meta.compared[rowIdx] = map[string]any{}
 		for _, slot := range slots {
 			if slot.column >= len(rawRow) {
 				return nil, loadMeta{}, fmt.Errorf("query returned %d columns, expected more than %d", len(rawRow), slot.column)
@@ -122,6 +138,8 @@ func loadLevel(
 				m[slot.rootField] = val
 			case len(slot.rimPath) > 0:
 				assignNestedRim(rimBuckets, slot.rimPath, val)
+			case slot.compared != "":
+				meta.compared[rowIdx][slot.compared] = val
 			default:
 				m[slot.rawAlias] = val
 			}
@@ -159,6 +177,19 @@ func loadLevel(
 			continue
 		}
 
+		joined, tenants := session.joins(cs)
+		var childFields []string
+		if tenants.child != "" {
+			childFields = []string{tenants.child}
+		}
+		// Children are grouped by their parent's key and, where it is compared, tenant.
+		groupKey := func(key any, compared map[string]any, field string) string {
+			if field == "" {
+				return canonicalID(key)
+			}
+			return strconv.Quote(canonicalID(key)) + canonicalID(compared[field])
+		}
+
 		childQuery := &Query{
 			orderBy: []query.Order{{Expr: expr.Field(cs.Spec.PrimaryKey), Direction: "asc"}},
 		}
@@ -170,13 +201,14 @@ func loadLevel(
 			mode,
 			append([]expr.Predicate{expr.In(cs.ChildKey, parentIDs...)}, cs.Fixed...),
 			session.holds(spec, held, cs),
+			childFields,
 		)
 		if err != nil {
 			return nil, loadMeta{}, err
 		}
 
 		var related map[relatedPair]bool
-		if cs.Joined && len(childRows) > 0 {
+		if joined && len(childRows) > 0 {
 			if related, err = loadRelatedPairs(ctx, session, engine, cs, parentIDs); err != nil {
 				return nil, loadMeta{}, err
 			}
@@ -185,10 +217,13 @@ func loadLevel(
 		grouped := make(map[string][]map[string]any, len(parentIDs))
 		groupedRevs := make(map[string]map[string]string, len(parentIDs))
 		for idx, cr := range childRows {
-			fkKey := canonicalID(cr[cs.ChildKey])
-			if cs.Joined && !related[relatedPair{parent: fkKey, child: canonicalID(cr[cs.Spec.PrimaryKey])}] {
+			if joined && !related[relatedPair{parent: canonicalID(cr[cs.ChildKey]), child: canonicalID(cr[cs.Spec.PrimaryKey])}] {
 				continue
 			}
+			if tenants.child != "" && childMeta.compared[idx][tenants.child] == nil {
+				continue
+			}
+			fkKey := groupKey(cr[cs.ChildKey], childMeta.compared[idx], tenants.child)
 			grouped[fkKey] = append(grouped[fkKey], cr)
 			if mode == modeCone && idx < len(childMeta.rootRevisions) && childMeta.rootRevisions[idx] != "" {
 				if groupedRevs[fkKey] == nil {
@@ -199,7 +234,7 @@ func loadLevel(
 		}
 
 		for i, r := range rows {
-			pKey := canonicalID(r[cs.ParentKey])
+			pKey := groupKey(r[cs.ParentKey], meta.compared[i], tenants.parent)
 			list := grouped[pKey]
 			if list == nil {
 				list = []map[string]any{}
@@ -212,6 +247,40 @@ func loadLevel(
 	}
 
 	return rows, meta, nil
+}
+
+// joins reports whether only the parent's join tells which children belong to it
+// in this session, and otherwise the tenant columns to compare. The session's own
+// tenant limits parents and children alike, so only an unscoped one compares theirs.
+func (s *Session) joins(cs *ChildSpec) (bool, tenantPair) {
+	if cs.Joined || !s.unscoped || cs.tenants.child == "" {
+		return cs.Joined, tenantPair{}
+	}
+	if _, declared := cs.Domain.Source().Columns[cs.tenants.child]; !declared {
+		return true, tenantPair{}
+	}
+	return false, cs.tenants
+}
+
+// comparedFields adds the tenant fields that the children of spec are compared
+// with. Rows that are not of one parent cannot have one.
+func (s *Session) comparedFields(spec *Spec, fields []string) ([]string, error) {
+	fields = slices.Clone(fields)
+	for _, name := range sortedNames(spec.Children) {
+		_, tenants := s.joins(spec.Children[name])
+		if tenants.parent == "" || slices.Contains(fields, tenants.parent) {
+			continue
+		}
+		single := !slices.ContainsFunc(spec.RawSelects, func(e expr.Expr) bool { return aggregates(spec.Domain, e) })
+		if len(spec.GroupBy) > 0 {
+			single = groupHolds(spec.Domain, spec.GroupBy, tenants.parent)
+		}
+		if !single {
+			return nil, NewError(ErrInvalidArgument, "relationship "+name+" needs "+tenants.parent+" to be selected when an unscoped session groups its rows", map[string]any{"relationship": name, "field": tenants.parent})
+		}
+		fields = append(fields, tenants.parent)
+	}
+	return fields, nil
 }
 
 // placeSlots finds the result column of each slot. The engine puts the

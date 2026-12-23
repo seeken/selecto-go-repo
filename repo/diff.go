@@ -404,10 +404,18 @@ func prepareChildCreate(cone *Cone, cs *ChildSpec, item map[string]any) (map[str
 			continue
 		}
 		if tenantField != "" && key == tenantField {
-			if !valuesEqual(cone.original[tenantFieldFor(cone.spec.Domain)], val) {
+			scoped := cone.session != nil && !cone.session.unscoped
+			owner, known := cone.original[tenantFieldFor(cone.spec.Domain)]
+			if scoped {
+				owner, known = cone.session.tenant, true
+			}
+			if known && !valuesEqual(owner, val) {
 				return nil, NewError(ErrScopeChangeForbidden, "cannot set cross-tenant scope on child "+cs.Name, map[string]any{"relationship": cs.Name, "field": key})
 			}
-			continue
+			if scoped {
+				// The session stores its own tenant.
+				continue
+			}
 		}
 		if _, isHB := hostBound[key]; isHB {
 			return nil, NewError(ErrHostBoundField, "child field "+key+" is host-bound", map[string]any{"relationship": cs.Name, "field": key})

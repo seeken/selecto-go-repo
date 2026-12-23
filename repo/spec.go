@@ -35,6 +35,8 @@ type ChildSpec struct {
 	// Owned is set when each child row belongs to one parent row, by the key that
 	// the relationship declares.
 	Owned bool
+	// tenants are the tenant columns that the join compares.
+	tenants tenantPair
 }
 
 // Spec is the parsed apex / rim / child-collection tree for a query selection.
@@ -303,6 +305,7 @@ func buildChildren(childPaths map[string][]string, parentDomain *domain.Domain, 
 			Fixed:     fixed,
 			Joined:    joined,
 			Owned:     ownedByKey(parentDomain, wrel, assoc, parentKey),
+			tenants:   tenantPairOf(parentDomain, wrel.Domain, assoc),
 		}
 	}
 	return out, nil

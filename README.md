@@ -14,6 +14,7 @@ Governed repository and editable **cone** layer for [`selecto-go`](https://githu
 - **`Distinct`:** Returns each combination of the selected fields once, before `Limit` and `Offset`. Rows can only be ordered by a selected field. A computed output (`SelectExpr` with anything but a field) needs a `GroupBy` whose fields are all selected.
 - **Names:** Each output has a name of its own. Two outputs with one name, such as an alias equal to a relationship, are refused; rename one with `As`.
 - **Child collections:** They hold the rows that the parent's association joins, including its `where`, `conditions` and scope keys. Compared fields, scope keys and bridges need the association to have an entry in the domain's `joins`.
+- **Tenants of children:** If both domains declare a `tenant_field`, a collection holds only children that have their parent's tenant. In a session `WithUnscoped`, the two columns are read to compare them, and are not returned unless they are selected. There, grouped rows with such a collection need the parent's `tenant_field` or primary key in their groups.
 - **`Row`:** Refuses a query that matches several rows. `Limit(1).Row` returns the first one.
 
 A selection that breaks one of these rules fails with `repo_invalid_argument`, and its details name the field, output or relationship.
@@ -30,6 +31,8 @@ A write keeps every child inside its association, so a stored child is always on
 | The session may not read the parent that the children are compared with | `missing_tenant_scope` (403), before the first statement |
 
 - The package never fills in a missing value: supply it, also when it is fixed.
+- A new child may give its own tenant. A session with a tenant stores its own, and refuses another one in an update with `repo_scope_change_forbidden` (403).
+- If both domains declare a `tenant_field`, a session `WithUnscoped` writes only children that have their parent's tenant. A new child then has to give it: without one it is refused with `repo_missing_required_field`, and with another one with `tenant_mismatch` (403), or `repo_scope_change_forbidden` if the cone holds the parent's tenant.
 - When one update changes the parent's compared field too, the children are compared with the new value.
 - A new child has no row in a join table yet, so a collection that goes over one takes updates and deletes only. The same holds if the association fixes or compares a field that the child's domain does not declare. For these collections, the parent is queried just before the write.
 - Below the first level, `CreateCone` compares children with one parent value per collection. Parents with different values are refused with `repo_invalid_argument`.
