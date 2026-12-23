@@ -65,7 +65,7 @@ names, err := currenciesRepo.Query(lookups).Select("code", "name").Rows(ctx)
 
 - To write a shared table with a tenant, declare `"writes": {"scope": {"shared": true}}` in its domain. `CreateCone` then returns the stored root fields from the write itself, without child collections, to-one relations or a row revision, because the session may not read the table. If the domain declares `row_revision`, an update of that cone needs `UpdateOptions.IfMatch`.
 
-`Session.RunTransaction` applies the database context declarations of the session's adapter. With a tenant binding, the session's tenant is compared with the context before the transaction begins. An unscoped session names no tenant, so there a binding refuses the transaction unless `TransactionOptions.Tenant` is set.
+`Session.RunTransaction` applies the database context declarations of the session's adapter. With a tenant binding, the session's tenant is compared with the context before the transaction begins. An unscoped session names no tenant, so there a binding refuses the transaction unless `TransactionOptions.Tenant` is set. A call on a session that is already in a transaction joins it and takes empty `TransactionOptions`: any option there is refused with `repo_invalid_argument`.
 
 ### Migrating
 

@@ -88,8 +88,14 @@ func FromTransaction(tx *postgres.Transaction, opts ...SessionOption) (*Session,
 // transaction-bound *Session sharing this session's tenant and bindings. The
 // database context declarations of the session's adapter apply to it, and its
 // tenant is the one that a tenant binding is compared with.
+//
+// Inside a transaction, work joins the one that is active. Its options are
+// settled, so any that opts names are refused with repo_invalid_argument.
 func (s *Session) RunTransaction(ctx context.Context, db *sql.DB, opts postgres.TransactionOptions, work func(*Session) error) error {
 	if s.tx != nil {
+		if opts.Schema != "" || opts.Timeout != 0 || opts.ReadOnly || opts.DBContext != nil || opts.Tenant != nil {
+			return NewError(ErrInvalidArgument, "the session is already in a transaction, whose options cannot change: pass empty TransactionOptions", nil)
+		}
 		return work(s)
 	}
 	if !s.unscoped && opts.Tenant == nil {
