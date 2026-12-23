@@ -258,7 +258,11 @@ func deltaCases() []deltaCase {
 	hostTitle := expr.Eq("title", "other")
 	instant := time.Date(2026, 3, 4, 5, 6, 7, 0, time.FixedZone("", 3600))
 	return []deltaCase{
-		{name: "create, update and delete", delta: mixed, merged: true},
+		// The deleted line may hold the unique sku of the new one, so the order counts.
+		{name: "create, update and delete", delta: mixed},
+		{name: "create without a unique value, update and delete", delta: object{
+			"create": rows(object{"qty": 7}), "update": rows(object{"id": 10, "qty": 9}), "delete": rows(object{"id": 11}),
+		}, merged: true},
 		{name: "delete not in allowed_ops", change: allow("insert", "update"), delta: mixed, code: "invalid_graph", cone: "repo_relationship_delete_forbidden"},
 		{name: "insert not in allowed_ops", change: allow("update", "delete"), delta: mixed, code: "invalid_graph", cone: "repo_relationship_not_writable"},
 		{name: "update not in allowed_ops", change: allow("insert", "delete"), delta: mixed, code: "invalid_graph", cone: "repo_relationship_not_writable"},
@@ -306,7 +310,7 @@ func deltaCases() []deltaCase {
 		{name: "decimals", delta: updates("price", "12345678.1234", 7), merged: true},
 		{name: "decimal text on create", delta: creates("price", "0.1", "99999999.9999")},
 		{name: "decimal overflow", delta: updates("price", "1", "123456789012.5"), code: "query_error"},
-		{name: "text for a number", delta: updates("qty", 1, "many"), code: "query_rule_not_evaluable"},
+		{name: "text for a number", delta: updates("qty", 1, "many"), code: "invalid_value"},
 		{name: "check violated", delta: updates("qty", 1, 5000), code: "database_check_violation"},
 		{name: "unique violated", delta: creates("sku", "A", "Q"), code: "database_unique_violation"},
 		{name: "null values", delta: updates("status", nil, "x")},
