@@ -5,10 +5,12 @@ package repohttp
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 
 	"github.com/seeken/selecto-go-repo/repo"
+	"github.com/seeken/selecto-go/fault"
 	"github.com/seeken/selecto-go/write"
 )
 
@@ -100,6 +102,13 @@ func WriteError(w http.ResponseWriter, err error) {
 	}
 	if re, ok := err.(*repo.Error); ok && len(re.Details) > 0 {
 		body["error"].(map[string]any)["details"] = re.Details
+	}
+	// Also when a session's transaction returns the core error itself, the client
+	// learns that the write may have been saved.
+	var core *write.Error
+	if code == fault.ErrTransactionOutcomeUnknown && errors.As(err, &core) {
+		body["error"].(map[string]any)["message"] = core.Message
+		body["error"].(map[string]any)["details"] = core.Details
 	}
 	writeJSON(w, status, body)
 }

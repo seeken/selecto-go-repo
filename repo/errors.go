@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"github.com/seeken/selecto-go/fault"
+	"github.com/seeken/selecto-go/write"
 )
 
 // Repo refusal codes matching the cross-language Selecto.Repo cone contract.
@@ -95,6 +96,10 @@ func normalizeWriteError(err error) error {
 	if code == "" {
 		return err
 	}
+	var core *write.Error
+	if code == fault.ErrTransactionOutcomeUnknown && errors.As(err, &core) {
+		return &Error{Code: code, Message: core.Message, Details: core.Details, Cause: err}
+	}
 	return &Error{
 		Code:    code,
 		Message: err.Error(),
@@ -126,7 +131,7 @@ func HTTPStatus(err error) int {
 		return http.StatusUnprocessableEntity
 	case ErrInvalidArgument, ErrInvalidIdentity:
 		return http.StatusBadRequest
-	default:
+	default: // fault.ErrTransactionOutcomeUnknown too: the write may have been saved
 		return http.StatusInternalServerError
 	}
 }
