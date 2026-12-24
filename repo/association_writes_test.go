@@ -176,6 +176,10 @@ func TestChildWritesStayWithinAssociation(t *testing.T) {
 		{"scope keys", object{"source_scope_key": "region", "target_scope_key": "region"}, object{"region": "eu"}, object{"region": "us"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			code, status := fault.ErrCardinalityMismatch, http.StatusConflict
+			if test.name == "scope keys" {
+				code, status = fault.ErrQueryRuleViolation, http.StatusUnprocessableEntity
+			}
 			sales := repo.Define(parseContract(t, saleContract(test.association)))
 			reload := []string{"number", "lines.sku", "lines.kind", "lines.qty", "lines.region"}
 			eachSale(t, func(t *testing.T, session *repo.Session, db *sql.DB) {
@@ -200,11 +204,11 @@ func TestChildWritesStayWithinAssociation(t *testing.T) {
 						continue
 					}
 					cone := load()
-					refusedWrite(t, db, "update out", fault.ErrQueryRuleViolation, http.StatusUnprocessableEntity,
+					refusedWrite(t, db, "update out", code, status,
 						update(cone, root, object{"update": []any{with(object{"id": 2}, test.outside)}}))
-					refusedWrite(t, db, "insert outside", fault.ErrQueryRuleViolation, http.StatusUnprocessableEntity,
+					refusedWrite(t, db, "insert outside", code, status,
 						update(cone, root, object{"create": []any{out(60, "new")}}))
-					refusedWrite(t, db, "one insert outside", fault.ErrQueryRuleViolation, http.StatusUnprocessableEntity,
+					refusedWrite(t, db, "one insert outside", code, status,
 						update(cone, root, object{"create": []any{in(60, "new"), out(61, "out")}}))
 				}
 				attrs := object{"id": 9, "number": "n1", "min_qty": 2, "region": "eu"}
@@ -217,7 +221,7 @@ func TestChildWritesStayWithinAssociation(t *testing.T) {
 						return sales.CreateCone(ctx, session, with(attrs, object{"lines": lines}), reload...)
 					}
 				}
-				refusedWrite(t, db, "CreateCone", fault.ErrQueryRuleViolation, http.StatusUnprocessableEntity, create(in(70, "in"), out(71, "out")))
+				refusedWrite(t, db, "CreateCone", code, status, create(in(70, "in"), out(71, "out")))
 				created, err := create(in(70, "in"))()
 				if err != nil {
 					t.Fatal(err)
@@ -274,8 +278,8 @@ func TestChildWritesCompareWithChangedParent(t *testing.T) {
 				return cone.Update(ctx, map[string]any{"min_qty": minimum, "lines": object{"create": []any{object{"id": 60, "sku": "new", "qty": qty}}}}, repo.UpdateOptions{})
 			}
 		}
-		refusedWrite(t, db, "too few for the new value", fault.ErrQueryRuleViolation, http.StatusUnprocessableEntity, update(5, 4))
-		refusedWrite(t, db, "parent without a value", fault.ErrQueryRuleViolation, http.StatusUnprocessableEntity, update(nil, 4))
+		refusedWrite(t, db, "too few for the new value", fault.ErrCardinalityMismatch, http.StatusConflict, update(5, 4))
+		refusedWrite(t, db, "parent without a value", fault.ErrCardinalityMismatch, http.StatusConflict, update(nil, 4))
 		updated, err := update(5, 5)()
 		if err != nil {
 			t.Fatal(err)
@@ -310,8 +314,8 @@ func undeclaredKind() object {
 	return sale
 }
 
-// What only a query on the parent relates is matched, and new children, which
-// it cannot show to be related, are refused.
+// What the child's own domain does not tell is matched too, and new children that are
+// not related are refused.
 func TestChildWritesThroughQueriedAssociation(t *testing.T) {
 	ctx := context.Background()
 	through := object{"through": object{"table": "picks", "owner_key": "sale_ref", "related_key": "line_ref"}, "related_key": "id"}
@@ -320,9 +324,10 @@ func TestChildWritesThroughQueriedAssociation(t *testing.T) {
 		contract object
 		leave    string
 		code     fault.Code
+		status   int
 	}{
-		{"join table", saleContract(through), "DELETE FROM picks WHERE line_ref = 2", fault.ErrQueryRuleViolation},
-		{"undeclared field", undeclaredKind(), "UPDATE lines SET kind = 'fee' WHERE id = 2", repo.ErrMissingRequiredField},
+		{"join table", saleContract(through), "DELETE FROM picks WHERE line_ref = 2", fault.ErrQueryRuleViolation, http.StatusUnprocessableEntity},
+		{"undeclared field", undeclaredKind(), "UPDATE lines SET kind = 'fee' WHERE id = 2", fault.ErrCardinalityMismatch, http.StatusConflict},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			sales := repo.Define(parseContract(t, test.contract))
@@ -339,8 +344,8 @@ func TestChildWritesThroughQueriedAssociation(t *testing.T) {
 						return cone.Update(ctx, map[string]any{"lines": lines}, repo.UpdateOptions{})
 					}
 				}
-				refusedWrite(t, db, "create", test.code, http.StatusUnprocessableEntity, update(object{"create": []any{object{"id": 60, "sku": "new"}}}))
-				refusedWrite(t, db, "CreateCone", test.code, http.StatusUnprocessableEntity, func() (*repo.Cone, error) {
+				refusedWrite(t, db, "create", test.code, test.status, update(object{"create": []any{object{"id": 60, "sku": "new"}}}))
+				refusedWrite(t, db, "CreateCone", test.code, test.status, func() (*repo.Cone, error) {
 					return sales.CreateCone(ctx, session, map[string]any{"id": 9, "number": "n9", "lines": []any{object{"id": 70, "sku": "new"}}})
 				})
 				if cone, err = update(object{"update": []any{object{"id": 2, "sku": "b2"}}})(); err != nil {
@@ -384,12 +389,12 @@ func TestCreateConeLimitsNestedChildren(t *testing.T) {
 			}
 		}
 		live := contract(object{"where": object{"state": "live"}})
-		refusedWrite(t, db, "fixed value", fault.ErrQueryRuleViolation, http.StatusUnprocessableEntity, create(live, object{"id": 80, "state": "live"}, object{"id": 81, "state": "old"}))
-		refusedWrite(t, db, "missing fixed value", repo.ErrMissingRequiredField, http.StatusUnprocessableEntity, create(live, object{"id": 80}))
+		refusedWrite(t, db, "fixed value", fault.ErrCardinalityMismatch, http.StatusConflict, create(live, object{"id": 80, "state": "live"}, object{"id": 81, "state": "old"}))
+		refusedWrite(t, db, "missing fixed value", fault.ErrCardinalityMismatch, http.StatusConflict, create(live, object{"id": 80}))
 		small := contract(compares("qty", "gte", "max_qty", false))
-		refusedWrite(t, db, "compared", fault.ErrQueryRuleViolation, http.StatusUnprocessableEntity, create(small, object{"id": 80, "max_qty": 2}))
-		refusedWrite(t, db, "parents that differ", repo.ErrInvalidArgument, http.StatusBadRequest, create(small, object{"id": 80, "max_qty": 1}, object{"id": 81, "max_qty": 1}))
-		if _, err := create(small, object{"id": 80, "max_qty": 1})(); err != nil {
+		refusedWrite(t, db, "compared", fault.ErrCardinalityMismatch, http.StatusConflict, create(small, object{"id": 80, "max_qty": 2}))
+		refusedWrite(t, db, "one of two parents", fault.ErrCardinalityMismatch, http.StatusConflict, create(small, object{"id": 80, "max_qty": 1}, object{"id": 81, "max_qty": 3}))
+		if _, err := create(small, object{"id": 80, "max_qty": 1}, object{"id": 81, "max_qty": 2})(); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := db.Exec("DELETE FROM sales WHERE id = 9; DELETE FROM lines WHERE id >= 70; DELETE FROM parts"); err != nil {
@@ -412,18 +417,15 @@ func TestChildWritesRefusedBeforeSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	unscoped := sessionFor(t, sqlite.New(db), repo.WithUnscoped())
-	for name, association := range map[string]object{
-		"kind": {"where": object{"kind": "goods"}},
-		"qty":  compares("min_qty", "lte", "qty", false),
+	keys := object{"source_scope_key": "region", "target_scope_key": "region"}
+	for name, row := range map[string]map[string]any{
+		"lines needs region": {"id": 9, "region": "eu", "lines": []any{object{"id": 70, "sku": "new"}}},
+		"need region":        {"id": 9, "lines": []any{object{"id": 70, "region": "eu"}}},
 	} {
-		_, err := repo.Define(parseContract(t, saleContract(association))).CreateCone(ctx, unscoped, map[string]any{"id": 9, "min_qty": 1, "lines": []any{object{"id": 70, "sku": "new"}}})
-		if repo.EffectiveCodeOf(err) != repo.ErrMissingRequiredField || repo.HTTPStatus(err) != http.StatusUnprocessableEntity || !strings.Contains(err.Error(), "lines needs "+name) {
-			t.Errorf("child without %s: %v", name, err)
+		_, err := repo.Define(parseContract(t, saleContract(keys))).CreateCone(ctx, unscoped, row)
+		if repo.EffectiveCodeOf(err) != repo.ErrMissingRequiredField || repo.HTTPStatus(err) != http.StatusUnprocessableEntity || !strings.Contains(err.Error(), name) {
+			t.Errorf("%s: %v", name, err)
 		}
-	}
-	_, err = repo.Define(parseContract(t, saleContract(compares("min_qty", "lte", "qty", false)))).CreateCone(ctx, unscoped, map[string]any{"id": 9, "lines": []any{object{"id": 70, "qty": 5}}})
-	if repo.EffectiveCodeOf(err) != repo.ErrMissingRequiredField || !strings.Contains(err.Error(), "min_qty") {
-		t.Errorf("parent without min_qty: %v", err)
 	}
 
 	contract := saleContract(compares("min_qty", "lte", "qty", false))
@@ -470,7 +472,7 @@ func TestLimitedChildWritesKeepTenantAndRevision(t *testing.T) {
 			}
 		}
 		_, err = cone.Update(ctx, map[string]any{"items": object{"create": []any{object{"id": 61, "sku": "few", "qty": 1, "kind": "goods"}}}}, repo.UpdateOptions{})
-		if repo.EffectiveCodeOf(err) != fault.ErrQueryRuleViolation {
+		if repo.EffectiveCodeOf(err) != fault.ErrCardinalityMismatch {
 			t.Errorf("too few: %v", err)
 		}
 		created, err := orders.CreateCone(ctx, session, map[string]any{"id": 9, "number": "n9", "status": "open", "min_qty": 1, "items": []any{object{"id": 70, "sku": "in", "qty": 1, "kind": "goods"}}}, "status", "items.sku")

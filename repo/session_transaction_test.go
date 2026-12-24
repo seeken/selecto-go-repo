@@ -73,7 +73,7 @@ func TestSessionTransactionOptions(t *testing.T) {
 			}
 			return create(tx, 73, 1)
 		})
-		if repo.HTTPStatus(err) != http.StatusUnprocessableEntity {
+		if repo.HTTPStatus(err) != http.StatusConflict {
 			t.Errorf("child outside its association: %v", err)
 		}
 		if after := storedSales(t, db); after != before {

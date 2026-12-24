@@ -26,17 +26,18 @@ A write keeps every child inside its association, so a stored child is always on
 
 | Write | Refusal |
 | --- | --- |
-| A new or changed child is outside the association | `query_rule_violation` (422) |
-| A changed or deleted child has left the association since the cone was loaded, or the parent's compared value has changed | `cardinality_mismatch` (409) |
-| A new child lacks a field that the association fixes or compares, or a new parent lacks the field that its new children are compared with | `repo_missing_required_field` (422), before the first statement |
+| A new or changed child does not meet the `where` or `conditions` as it is stored | `cardinality_mismatch` (409) |
+| A changed or deleted child is not, or no longer, in the association | `cardinality_mismatch` (409) |
+| A new or changed child has another scope key than its parent | `query_rule_violation` (422) |
+| A new child lacks a scope key, or a new parent the one that its new children are compared with | `repo_missing_required_field` (422), before the first statement |
 | The session may not read the parent that the children are compared with | `missing_tenant_scope` (403), before the first statement |
 
-- The package never fills in a missing value: supply it, also when it is fixed.
+- Nothing fills in a value from the association. The stored child counts: one without `status` below `where: {"status": "open"}` is stored only if the database's default is `open`.
 - A new child may give its own tenant. A session with a tenant stores its own, and refuses another one in an update with `repo_scope_change_forbidden` (403).
 - If both domains declare a `tenant_field`, a session `WithUnscoped` writes only children that have their parent's tenant. A new child then has to give it: without one it is refused with `repo_missing_required_field`, and with another one with `tenant_mismatch` (403), or `repo_scope_change_forbidden` if the cone holds the parent's tenant.
 - When one update changes the parent's compared field too, the children are compared with the new value.
-- A new child has no row in a join table yet, so a collection that goes over one takes updates and deletes only. The same holds if the association fixes or compares a field that the child's domain does not declare. The statement that changes or deletes a child of such a collection contains the association as a condition, so a child that another session takes out of it meanwhile is refused with `cardinality_mismatch`. There are two limits. If the same update also writes the join table, as a collection of its own, the children are compared only just before the write. And on PostgreSQL, a role that may delete children but not update them cannot lock the child first: if its delete has to wait for another session's change of that row, it does not see what that session changed in other rows.
-- Below the first level, `CreateCone` compares children with one parent value per collection. Parents with different values are refused with `repo_invalid_argument`.
+- A new child has no row in a join table yet, so a collection that goes over one takes updates and deletes only. The same holds if the child's domain does not declare its scope key. The statement that changes or deletes a child of such a collection contains the association as a condition, so a child that another session takes out of it meanwhile is refused with `cardinality_mismatch`. There are two limits. If the same update also writes the join table, as a collection of its own, the children are compared only just before the write. And on PostgreSQL, a role that may delete children but not update them cannot lock the child first: if its delete has to wait for another session's change of that row, it does not see what that session changed in other rows.
+- Below the first level, `CreateCone` compares scope keys with one parent value per collection. Parents with different values are refused with `repo_invalid_argument`.
 
 ## Tenants
 

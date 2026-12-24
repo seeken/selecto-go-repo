@@ -11,18 +11,16 @@ import (
 	"github.com/seeken/selecto-go/fault"
 )
 
-// relatedChild is a child relationship with the conditions that its association
-// puts on the rows written through it.
+// relatedChild is a child relationship with what its association requires of the
+// rows written through it, besides its where and conditions, which every graph checks.
 type relatedChild struct {
 	name     string
 	parent   *domain.Domain
 	child    *domain.Domain
 	childKey string
-	fixed    []expr.Predicate
-	// compared are the conditions and the scope keys, which compare a field of
-	// the parent with one of the child.
+	// compared are the scope keys: a field of the parent and one of the child.
 	compared []domain.JoinCondition
-	// required are the child's fields among those conditions.
+	// required are the child's fields among them.
 	required []string
 	// undeclared are the fields among them that the child domain does not declare.
 	undeclared []string
@@ -67,15 +65,7 @@ func (s *Session) relatedChildOf(parent *domain.Domain, name string, rel domain.
 		r.undeclared = append(r.undeclared, field)
 		return false
 	}
-	where := map[string]any{}
-	for _, field := range sortedNames(assoc.Where) {
-		if declares(field) {
-			where[field] = assoc.Where[field]
-			r.required = append(r.required, field)
-		}
-	}
-	r.fixed, _ = fixedConditions(r.child, where)
-	conditions := slices.Clone(assoc.Conditions)
+	var conditions []domain.JoinCondition
 	if assoc.Through == nil && assoc.SourceScopeKey != "" && assoc.TargetScopeKey != "" {
 		conditions = append(conditions, domain.JoinCondition{Left: assoc.SourceScopeKey, Op: "eq", Right: assoc.TargetScopeKey})
 	}
@@ -92,11 +82,6 @@ func (s *Session) relatedChildOf(parent *domain.Domain, name string, rel domain.
 		}
 	}
 	return r
-}
-
-// limited reports whether the association limits its children beyond their key.
-func (r relatedChild) limited() bool {
-	return len(r.fixed)+len(r.compared) > 0 || r.queried()
 }
 
 // queried reports whether only a query on the parent tells which children the
@@ -131,53 +116,26 @@ func (r relatedChild) admitCreates(rows []map[string]any) error {
 	return nil
 }
 
-// limit returns the child domain with the association's conditions as required
+// limit returns the child domain with the association's scope keys as required
 // predicates, so that every match and every stored row satisfies them. value
 // gives the parent's value of a field.
 func (r relatedChild) limit(child *domain.Domain, creates bool, value func(field string) (any, error)) (*domain.Domain, error) {
-	predicates := slices.Clone(r.fixed)
+	var predicates []expr.Predicate
 	for _, condition := range r.compared {
 		left, err := value(condition.Left)
 		if err != nil {
 			return nil, err
 		}
-		if left == nil && !condition.Open {
+		if left == nil {
 			code := fault.ErrCardinalityMismatch
 			if creates {
 				code = fault.ErrQueryRuleViolation
 			}
 			return nil, NewError(code, r.name+" relates no child to a parent without a value of "+condition.Left, map[string]any{"relationship": r.name, "field": condition.Left})
 		}
-		predicates = append(predicates, comparedWith(condition, left))
+		predicates = append(predicates, expr.Eq(condition.Right, left))
 	}
 	return requiring(child, predicates)
-}
-
-// comparedWith is a condition on the child for a parent whose value is left.
-func comparedWith(condition domain.JoinCondition, left any) expr.Predicate {
-	right := condition.Right
-	var predicate expr.Predicate
-	switch condition.Op {
-	case "eq":
-		return expr.Eq(right, left)
-	case "ne":
-		return expr.Not(expr.Eq(right, left))
-	case "lt":
-		predicate = expr.GT(right, left)
-	case "lte":
-		predicate = expr.GTE(right, left)
-	case "gt":
-		predicate = expr.LT(right, left)
-	default:
-		predicate = expr.LTE(right, left)
-	}
-	if !condition.Open {
-		return predicate
-	}
-	if left == nil {
-		return expr.IsNull(right)
-	}
-	return expr.Or(expr.IsNull(right), predicate)
 }
 
 // withChildren returns d with the child domains given in its relationships.
@@ -250,7 +208,7 @@ func (s *Session) limitCreates(d *domain.Domain, rows []map[string]any) (*domain
 		if err != nil {
 			return nil, err
 		}
-		if related := s.relatedChildOf(d, name, rel); related.limited() {
+		if related := s.relatedChildOf(d, name, rel); related.comparesParent() {
 			if err := related.admitCreates(items); err != nil {
 				return nil, err
 			}
@@ -309,7 +267,7 @@ func (s *Session) readsParents(d *domain.Domain, written func(name string) bool)
 	relationships := d.Writes().Relationships
 	for _, name := range sortedNames(relationships) {
 		rel := relationships[name]
-		if rel.Domain != nil && written(name) && s.relatedChildOf(d, name, rel).comparesParent() {
+		if rel.Domain != nil && written(name) && (len(d.Source().Associations[name].Conditions) > 0 || s.relatedChildOf(d, name, rel).comparesParent()) {
 			return missingTenantColumn(d, false)
 		}
 	}
@@ -341,7 +299,7 @@ func (c *Cone) limitChanges(ctx context.Context, diff *DiffResult) (*limitedChan
 	var fields []string
 	for _, name := range sortedNames(diff.Children) {
 		r := c.session.relatedChildOf(d, name, c.spec.Children[name].RelSpec)
-		if !r.limited() {
+		if !r.comparesParent() {
 			continue
 		}
 		if err := r.admitCreates(diff.Children[name].Creates); err != nil {
@@ -430,11 +388,6 @@ func (r relatedChild) keepsKeys(d *domain.Domain, root map[string]any, updates [
 		child = append(child, r.through.TargetScopeKey)
 		if r.relatedKey != r.child.PrimaryKey() {
 			child = append(child, r.relatedKey)
-		}
-	}
-	for _, condition := range assoc.Conditions {
-		if slices.Contains(r.undeclared, condition.Right) {
-			parent = append(parent, condition.Left)
 		}
 	}
 	for _, field := range parent {
