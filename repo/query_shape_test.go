@@ -348,6 +348,10 @@ func TestChildrenBesideExpressions(t *testing.T) {
 			}},
 		{name: "another parent key", want: "[id:2 items:[map[id:4 order_number:n2 sku:c]] number:n2]",
 			change: func(contract object) {
+				writes := section(contract, "writes")
+				writes["operations"] = with(section(writes, "operations"), object{
+					"upsert": object{"enabled": true, "conflict_targets": []any{[]any{"number"}}},
+				})
 				relationship := section(contract, "writes", "relationships", "items")
 				relationship["parent_key"], relationship["child_key"] = "number", "order_number"
 				association := section(contract, "source", "associations", "items")

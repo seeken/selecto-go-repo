@@ -51,6 +51,10 @@ A child collection without a tenant column may be read with its parent, at any d
 
 - `ownership` is `owned`, `child_key` is declared, and the association, if there is one, uses the same keys without a join table.
 - `parent_key` is the parent's primary key, or a field that is an upsert conflict target by itself. Two tenants' parents could share any other key, and so their children.
+
+  For a globally unique order number, declare `"conflict_targets": [["number"]]`
+  under `writes.operations.upsert`. A number reused across tenants cannot
+  identify a parent for a child write. Use the primary key for that write.
 - The parent declares its tenant column, or is held in the same way by its own parent and is not marked `writes.scope.shared`.
 
 A child that declares a tenant column is limited by that column as well. The rows are reached only through the parents that the query returned; the child's domain is still refused on its own.

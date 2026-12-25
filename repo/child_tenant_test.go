@@ -10,6 +10,7 @@ import (
 	"github.com/seeken/selecto-go-repo/repo"
 	"github.com/seeken/selecto-go/expr"
 	"github.com/seeken/selecto-go/fault"
+	"github.com/seeken/selecto-go/sqlite"
 )
 
 const tenantTables = `
@@ -58,11 +59,70 @@ func skusOf(rows []map[string]any) string {
 	return strings.Join(out, "|")
 }
 
-func TestUnscopedCollectionsHoldTheirParentsTenant(t *testing.T) {
-	ctx := context.Background()
+func salesByNumber() object {
 	byNumber := tenantContract(object{"owner_key": "number", "related_key": "sale_number"})
 	relationship := section(byNumber, "writes", "relationships", "lines")
 	relationship["parent_key"], relationship["child_key"] = "number", "sale_number"
+	return byNumber
+}
+
+func TestTenantWritesByNumber(t *testing.T) {
+	ctx := context.Background()
+	for _, unique := range []bool{false, true} {
+		contract := salesByNumber()
+		name := "shared number"
+		if unique {
+			name = "unique number"
+			section(contract, "writes", "operations")["upsert"] = object{"enabled": true, "conflict_targets": []any{[]any{"number"}}}
+		}
+		sales := repo.Define(parseContract(t, contract))
+		t.Run(name, func(t *testing.T) {
+			eachAdapter(t, func(t *testing.T, adapter selecto.QueryAdapter, db *sql.DB) {
+				fixture := tenantTables
+				if unique {
+					fixture += `
+UPDATE sales SET number = 'n2' WHERE id = 2;
+UPDATE lines SET sale_number = 'n2' WHERE id = 4;
+CREATE UNIQUE INDEX sale_numbers ON sales(number);`
+				}
+				if _, err := db.Exec(fixture); err != nil {
+					t.Fatal(err)
+				}
+				mine := sessionFor(t, adapter, repo.WithTenant(7))
+				cone, err := sales.Query(mine).Select("number", "lines.sku").FindCone(ctx, 1)
+				if err != nil || lineSkus(cone) != "own" {
+					t.Fatalf("expected only the tenant's line: %v, %v", cone, err)
+				}
+				write := func(id int) func() (*repo.Cone, error) {
+					return func() (*repo.Cone, error) {
+						return cone.Update(ctx, object{"lines": object{"update": rows(object{"id": id, "sku": "edited"})}}, repo.UpdateOptions{})
+					}
+				}
+				refusedWrite(t, db, "foreign line", repo.ErrUnknownChildIdentity, 409, write(2))
+				if !unique {
+					code := fault.ErrInvalidDomain
+					if _, ok := adapter.(*sqlite.Adapter); ok {
+						code = fault.ErrOwnedKeyComparisonNotEvaluable
+					}
+					refusedWrite(t, db, "ambiguous parent", code, 500, write(1))
+					return
+				}
+				updated, err := write(1)()
+				if err != nil || lineSkus(updated) != "edited" {
+					t.Fatalf("expected the edited line: %v, %v", updated, err)
+				}
+				var untouched int
+				if err := db.QueryRow("SELECT count(*) FROM lines WHERE tenant_id = 8 AND ((id = 2 AND sku = 'far') OR (id = 4 AND sku = 'other'))").Scan(&untouched); err != nil || untouched != 2 {
+					t.Fatalf("other tenant's lines changed: %d, %v", untouched, err)
+				}
+			})
+		})
+	}
+}
+
+func TestUnscopedCollectionsHoldTheirParentsTenant(t *testing.T) {
+	ctx := context.Background()
+	byNumber := salesByNumber()
 	undeclared := tenantContract(nil)
 	delete(undeclared["joins"].(object), "lines")
 	for _, test := range []struct {

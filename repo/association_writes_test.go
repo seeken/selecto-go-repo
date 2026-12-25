@@ -69,6 +69,13 @@ func saleContract(association object) object {
 	sale := saleDomain("sales", "id:integer", "number:string", "min_qty:integer", "region:string")
 	line := saleDomain("lines", "id:integer", "sale_id:integer", "kind:string", "qty:integer", "region:string", "sku:string")
 	owns(sale, "lines", line, "sale_id", association)
+	if through, ok := association["through"].(object); ok {
+		// The join table has no tenant column, as the tables that it relates.
+		table := through["table"].(string)
+		links := saleDomain(table, "sale_ref:integer", "line_ref:integer")["source"].(object)
+		links["primary_key"] = "line_ref"
+		sale["schemas"].(object)[table] = links
+	}
 	return sale
 }
 
